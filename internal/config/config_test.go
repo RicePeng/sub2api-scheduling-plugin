@@ -10,18 +10,46 @@ func TestDecodeDefaultsAndStrictInput(t *testing.T) {
 	c, err := Decode([]byte("{}"))
 	if err != nil || c.AutomationEnabled || !c.UpstreamRatesEnabled || c.PollSeconds != 60 || c.AccountIDs == nil ||
 		c.Rule.MinCacheRatio != .8 || c.Rule.MaxAverageFirstTokenMs != 10000 ||
-		c.Rule.MinRequests != 20 || c.Rule.TriggerSamples != 2 || c.Rule.RecoverySamples != 2 ||
-		c.Rule.ConfirmationSeconds != 180 || c.Rule.RecoverySeconds != 300 ||
+		c.Rule.MinRequests != 20 || c.Rule.TriggerSamples != 2 || c.Rule.RecoverySamples != 1 || c.Rule.QualityWindowSeconds != DefaultQualityWindowSeconds ||
+		c.Rule.QualityGrades != DefaultQualityGrades() || c.Rule.ConfirmationSeconds != 0 || c.Rule.RecoverySeconds != 0 ||
+		!c.Rule.InstantEvictionEnabled || c.Rule.InstantEvictionSamples != 5 || c.Rule.InstantEvictionHits != 3 ||
+		c.Rule.InstantEvictionCacheRatio != .5 || c.Rule.InstantEvictionTTFTMs != 60000 ||
 		c.Rule.MaxRateMultiplier != .2 || c.GroupRules["excellent"].ExclusiveRateBelow != .05 ||
 		c.GroupRules["excellent"].ExclusiveMinCacheRatio != .8 || c.GroupRules["excellent"].ExclusiveMaxAverageFirstTokenMs != 10000 {
 		t.Fatalf("unsafe defaults: %+v %v", c, err)
 	}
 	for _, raw := range []string{`null`, `{"unknown":1}`, `{} {}`, `{"admin_api_key":"SECRET"}`,
 		`{"poll_seconds":1}`, `{"account_ids":[1,1]}`, `{"rule":{"action":"delete"}}`,
-		`{"automation_enabled":true}`, `{"admin_url":"https://user:SECRET@example.test","admin_api_key":"x"}`} {
+		`{"automation_enabled":true}`, `{"rule":{"quality_window_seconds":59}}`,
+		`{"rule":{"quality_window_seconds":86401}}`, `{"admin_url":"https://user:SECRET@example.test","admin_api_key":"x"}`} {
 		_, err := Decode([]byte(raw))
 		if err == nil || strings.Contains(err.Error(), "SECRET") {
 			t.Fatalf("invalid or leaky result for %s: %v", raw, err)
+		}
+	}
+}
+
+func TestSharedQualityGradesAndRetiredConfirmation(t *testing.T) {
+	c, err := Decode([]byte(`{"rule":{"confirmation_seconds":30,"quality_grades":{"good":{"min_cache_ratio":0.85,"max_first_token_ms":18000}}},"group_rules":{"general":{"confirmation_seconds":180}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := DefaultQualityGrades()
+	want.Good = QualityThreshold{MinCacheRatio: .85, MaxFirstTokenMs: 18000}
+	parsed, err := Decode(c.JSON())
+	if err != nil || parsed.GroupRule("openai", "general").QualityGrades != want ||
+		parsed.GroupRule("anthropic", "excellent").QualityGrades != want ||
+		strings.Contains(string(c.JSON()), "confirmation_seconds") {
+		t.Fatalf("shared grades or legacy time migration did not survive save: grades=%+v error=%v", parsed.Rule.QualityGrades, err)
+	}
+	for _, tiers := range []string{
+		`{"healthy":{"min_cache_ratio":0.79}}`,
+		`{"good":{"max_first_token_ms":7000}}`,
+		`{"fair":{"min_cache_ratio":-0.1}}`,
+		`{"fair":{"max_first_token_ms":3600001}}`,
+	} {
+		if _, err := Decode([]byte(`{"rule":{"quality_grades":` + tiers + `}}`)); err == nil {
+			t.Fatalf("invalid quality grades accepted: %s", tiers)
 		}
 	}
 }
@@ -114,8 +142,10 @@ func TestAutomationAndCacheActionValidation(t *testing.T) {
 }
 
 func TestGroupRulesAndPlatformSettingsNormalizeIndependently(t *testing.T) {
+	base := Defaults().Rule
+	base.MinCacheRatio, base.RecoverySamples, base.CooldownSeconds = .25, 3, 300
 	c := Defaults()
-	c.GroupRules = map[string]Rule{"good": {MinCacheRatio: .25, MinRequests: 20, TriggerSamples: 2, RecoverySamples: 3, CooldownSeconds: 300, Action: "pause", PriorityPenalty: 10}}
+	c.GroupRules = map[string]Rule{"good": base}
 	c.PlatformGroupPriorities = map[string]map[string]int{"openai": {"good": 7}, "anthropic": {"good": 70}}
 	c.PlatformGroupRules = map[string]map[string]Rule{"openai": {"good": {MinCacheRatio: .4}}, "anthropic": {"good": {MaxAverageFirstTokenMs: 800}}}
 	parsed, err := Decode(c.JSON())
@@ -130,6 +160,25 @@ func TestGroupRulesAndPlatformSettingsNormalizeIndependently(t *testing.T) {
 	}
 	if parsed.GroupPriorities["temporary"] != 99 {
 		t.Fatal("temporary priority must be fixed at 99")
+	}
+}
+
+func TestInstantEvictionSettingsAreSharedAcrossGroups(t *testing.T) {
+	c := Defaults()
+	c.Rule.InstantEvictionSamples, c.Rule.InstantEvictionHits = 6, 4
+	c.Rule.InstantEvictionCacheRatio, c.Rule.InstantEvictionTTFTMs = .45, 55000
+	c.GroupRules["good"] = Rule{InstantEvictionSamples: 2, InstantEvictionHits: 1, InstantEvictionCacheRatio: .1}
+	c.PlatformGroupRules = map[string]map[string]Rule{"openai": {"general": {InstantEvictionSamples: 3, InstantEvictionHits: 2}}}
+	parsed, err := Decode(c.JSON())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range []string{"excellent", "good", "general", "reserve"} {
+		rule := parsed.GroupRule("openai", group)
+		if rule.InstantEvictionSamples != 6 || rule.InstantEvictionHits != 4 ||
+			rule.InstantEvictionCacheRatio != .45 || rule.InstantEvictionTTFTMs != 55000 {
+			t.Fatalf("shared instant settings diverged for %s: %+v", group, rule)
+		}
 	}
 }
 
@@ -152,6 +201,18 @@ func TestAccountSettingsAndGroupPriorities(t *testing.T) {
 	c.GroupPriorities["unknown"] = 1
 	if _, err := Decode(c.JSON()); err == nil {
 		t.Fatal("unknown group priority must be rejected")
+	}
+}
+
+func TestFallbackAccountsAreLimitedPerPlatformAndLegacyPeriodsAreIgnored(t *testing.T) {
+	raw := `{"account_ids":[1,2,3],"account_settings":[{"account_id":1,"platform":"openai","group":"general","fallback":true},{"account_id":2,"platform":"openai","group":"good","fallback":true},{"account_id":3,"platform":"openai","group":"reserve","fallback":true}],"rule":{"first_token_periods":5}}`
+	if _, err := Decode([]byte(raw)); err == nil {
+		t.Fatal("more than two fallback accounts for a platform were accepted")
+	}
+	raw = `{"account_ids":[1],"account_settings":[{"account_id":1,"platform":"openai","group":"general","fallback":true}],"rule":{"first_token_periods":5}}`
+	c, err := Decode([]byte(raw))
+	if err != nil || !c.AccountSettings[0].Fallback || strings.Contains(string(c.JSON()), "first_token_periods") {
+		t.Fatalf("legacy first-token period was not ignored or fallback was lost: %+v %v", c, err)
 	}
 }
 

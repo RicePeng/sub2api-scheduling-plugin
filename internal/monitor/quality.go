@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,69 +22,36 @@ type legacyQualityTrack struct {
 	LegacyAnchor string `json:"legacy_anchor,omitempty"`
 }
 
-type firstTokenWindowMetric struct {
-	Average *float64 `json:"ms,omitempty"`
-	Samples int      `json:"n"`
-}
-
-const firstTokenHistoryLimit = 20
-
-func firstTokenPeriods(rule config.Rule) int {
-	if rule.FirstTokenPeriods < 1 {
-		return config.DefaultFirstTokenPeriods
+func qualityWindowMaxAge(rule config.Rule) time.Duration {
+	seconds := rule.QualityWindowSeconds
+	if seconds < 1 {
+		seconds = config.DefaultQualityWindowSeconds
 	}
-	return rule.FirstTokenPeriods
+	return time.Duration(seconds) * time.Second
 }
 
 func policyDiffersForHealth(previous, current config.Rule) bool {
-	// FirstTokenPeriods was introduced after the persisted policy format. A
-	// missing legacy field must not clear an active hold during migration.
-	if previous.FirstTokenPeriods == 0 {
-		previous.FirstTokenPeriods = current.FirstTokenPeriods
+	if previous.QualityWindowSeconds == 0 {
+		previous.QualityWindowSeconds = current.QualityWindowSeconds
 	}
+	// The pre-0.1.4 ledger has none of the realtime fields. Do not treat the
+	// newly supplied defaults as an operator policy change.
+	if previous.InstantEvictionSamples == 0 && previous.InstantEvictionHits == 0 &&
+		previous.InstantEvictionTTFTMs == 0 && previous.InstantEvictionCacheRatio == 0 {
+		previous.InstantEvictionEnabled = current.InstantEvictionEnabled
+		previous.InstantEvictionSamples, previous.InstantEvictionHits = current.InstantEvictionSamples, current.InstantEvictionHits
+		previous.InstantEvictionTTFTMs, previous.InstantEvictionCacheRatio = current.InstantEvictionTTFTMs, current.InstantEvictionCacheRatio
+	}
+	if previous.QualityGrades == (config.QualityGrades{}) {
+		previous.QualityGrades = config.DefaultQualityGrades()
+	}
+	if current.QualityGrades == (config.QualityGrades{}) {
+		current.QualityGrades = config.DefaultQualityGrades()
+	}
+	// Legacy standalone thresholds no longer affect quality decisions.
+	previous.MinCacheRatio, previous.MaxAverageFirstTokenMs = 0, 0
+	current.MinCacheRatio, current.MaxAverageFirstTokenMs = 0, 0
 	return config.NormalizeRule(previous) != config.NormalizeRule(current)
-}
-
-func appendFirstTokenWindow(r *ActionRecord, window adminapi.QualityWindow) {
-	if r == nil {
-		return
-	}
-	if !freshQualityWindow(window, latestSample(r.QualityLegacyAnchor, r.FirstTokenThrough)) {
-		return
-	}
-	r.FirstTokenThrough = window.LastSample
-	r.FirstTokenWindows = append(r.FirstTokenWindows, firstTokenWindowMetric{Average: window.AverageFirstTokenMs, Samples: window.FirstTokenSamples})
-	if len(r.FirstTokenWindows) > firstTokenHistoryLimit {
-		r.FirstTokenWindows = r.FirstTokenWindows[len(r.FirstTokenWindows)-firstTokenHistoryLimit:]
-	}
-}
-
-func firstTokenSummary(r *ActionRecord, windows []adminapi.QualityWindow, periods int) (average *float64, samples, count int) {
-	var progress ActionRecord
-	if r != nil {
-		progress.FirstTokenWindows = slices.Clone(r.FirstTokenWindows)
-		progress.FirstTokenThrough, progress.QualityLegacyAnchor = r.FirstTokenThrough, r.QualityLegacyAnchor
-	}
-	for _, window := range windows {
-		appendFirstTokenWindow(&progress, window)
-	}
-	metrics := progress.FirstTokenWindows
-	if len(metrics) > periods {
-		metrics = metrics[len(metrics)-periods:]
-	}
-	var total float64
-	for _, metric := range metrics {
-		samples += metric.Samples
-		if metric.Average != nil && metric.Samples == config.QualityWindowRequests {
-			total += *metric.Average
-			count++
-		}
-	}
-	if count < periods {
-		return nil, samples, count
-	}
-	value := total / float64(count)
-	return &value, samples, count
 }
 
 // Compare timestamps and numeric IDs, not their variable-width encodings.
@@ -111,7 +79,6 @@ func legacyQualityAnchor(r *ActionRecord) string {
 	// from either per-model windows or the previous account window.
 	last := latestSample("", r.QualityLegacyAnchor)
 	last = latestSample(last, r.LastQualityWindow)
-	last = latestSample(last, r.FirstTokenThrough)
 	if r.QualityHistoryRetry != nil {
 		last = latestSample(last, r.QualityHistoryRetry.Through)
 	}
@@ -126,11 +93,9 @@ func legacyQualityAnchor(r *ActionRecord) string {
 }
 
 func resetQualityProgress(r *ActionRecord) {
-	r.BadWindows, r.GoodWindows, r.ProvisionalGoodWindows = 0, 0, 0
+	r.BadWindows, r.GoodWindows = 0, 0
 	r.LastQualityWindow, r.QualityReason = "", ""
-	r.QualityBadSince, r.QualityEvaluatedAt = nil, nil
-	r.FirstTokenWindows = nil
-	r.FirstTokenThrough = ""
+	r.QualityEvaluatedAt = nil
 }
 
 func migrateQualityWindow(r *ActionRecord) {
@@ -193,10 +158,10 @@ func retryPriorQualityHistory(ctx context.Context, api API, row *AccountStatus, 
 		return nil, false
 	}
 	w, err := api.RecentUsageSince(ctx, row.ID, retry.Since, until, rule.MinInputTokens)
-	w.SealQuality(retry.Since, latestSample(history.LastSample, record.QualityLegacyAnchor))
+	w.SealQuality(retry.Since, latestSample(history.LastSample, record.QualityLegacyAnchor), qualityWindowMaxAge(rule))
 	windows := w.QualityWindows
 	if w.QualityScanLimitReached && w.QualityCurrent != nil && !w.QualityCurrent.WindowKnown {
-		windows = w.QualityPredecessors(retry.Since, retry.Through, qualityHistoryLimit)
+		windows = w.QualityPredecessors(retry.Since, retry.Through, qualityHistoryLimit, qualityWindowMaxAge(rule))
 	}
 	windows = slices.DeleteFunc(windows, func(window adminapi.QualityWindow) bool {
 		return sampleAfter(window.LastSample, retry.Through)
@@ -234,13 +199,68 @@ func readQualityHistory(ctx context.Context, store Store, c config.Config, row *
 	return &saved
 }
 
-func qualityMeasurement(rule config.Rule, window adminapi.QualityWindow, averageFirstTokenMs *float64, firstTokenWindowCount int) (bad, known bool, reason string) {
-	rule.MaxRateMultiplier = 0 // Price policy is evaluated separately by the scheduler.
-	bad, known, reason, _ = evaluate(rule, AccountStatus{Complete: true,
-		Requests: window.Requests, CacheRatio: window.CacheRatio,
-		AverageFirstTokenMs: window.AverageFirstTokenMs, FirstTokenPeriodAverage: averageFirstTokenMs,
-		FirstTokenSamples: window.FirstTokenSamples, FirstTokenWindows: firstTokenWindowCount})
-	return bad, known, reason
+const qualityGradeMinimumRequests = config.QualityWindowRequests * 4 / 5
+
+type qualityGradeSummary struct {
+	Key, Reason                              string
+	Excellent, Good, Fair, Abnormal, Unknown int
+	Qualified                                int
+}
+
+func qualityGradeLabel(key string) string {
+	return map[string]string{"healthy": "优秀", "good": "良好", "fair": "一般", "abnormal": "异常", "pending": "待评估"}[key]
+}
+
+// qualityGrade classifies every request in a complete account window. The
+// averages remain diagnostics only and never determine scheduling.
+func qualityGrade(grades config.QualityGrades, window adminapi.QualityWindow) qualityGradeSummary {
+	if grades == (config.QualityGrades{}) {
+		grades = config.DefaultQualityGrades()
+	}
+	summary := qualityGradeSummary{Key: "pending"}
+	if len(window.Recent) != config.QualityWindowRequests {
+		summary.Reason = fmt.Sprintf("待评估 · 窗口样本 %d/%d", len(window.Recent), config.QualityWindowRequests)
+		return summary
+	}
+	for _, sample := range window.Recent {
+		if sample.FirstTokenMs == nil || *sample.FirstTokenMs < 0 || math.IsNaN(sample.CacheRatio) || math.IsInf(sample.CacheRatio, 0) || sample.CacheRatio < 0 || sample.CacheRatio > 1 {
+			summary.Unknown++
+			continue
+		}
+		cache, ttft := sample.CacheRatio, float64(*sample.FirstTokenMs)
+		switch {
+		case cache >= grades.Healthy.MinCacheRatio && ttft <= float64(grades.Healthy.MaxFirstTokenMs):
+			summary.Excellent++
+		case cache >= grades.Good.MinCacheRatio && ttft <= float64(grades.Good.MaxFirstTokenMs):
+			summary.Good++
+		case cache >= grades.Fair.MinCacheRatio && ttft <= float64(grades.Fair.MaxFirstTokenMs):
+			summary.Fair++
+		default:
+			summary.Abnormal++
+		}
+	}
+	summary.Qualified = summary.Excellent + summary.Good + summary.Fair
+	if summary.Unknown > 0 {
+		summary.Reason = fmt.Sprintf("待评估 · 首字样本缺失 %d 次", summary.Unknown)
+		return summary
+	}
+	switch {
+	case summary.Excellent >= qualityGradeMinimumRequests:
+		summary.Key = "healthy"
+	case summary.Excellent+summary.Good >= qualityGradeMinimumRequests:
+		summary.Key = "good"
+	case summary.Qualified >= qualityGradeMinimumRequests:
+		summary.Key = "fair"
+	default:
+		summary.Key = "abnormal"
+	}
+	summary.Reason = fmt.Sprintf("%s · %d/%d 达标 · 异常 %d（优秀 %d，良好 %d，一般 %d）", qualityGradeLabel(summary.Key), summary.Qualified, config.QualityWindowRequests, summary.Abnormal, summary.Excellent, summary.Good, summary.Fair)
+	return summary
+}
+
+func qualityMeasurement(rule config.Rule, window adminapi.QualityWindow) (bad, known bool, reason string, summary qualityGradeSummary) {
+	summary = qualityGrade(rule.QualityGrades, window)
+	return summary.Key == "abnormal", summary.Key != "pending", summary.Reason, summary
 }
 
 func freshQualityWindow(window adminapi.QualityWindow, after string) bool {
@@ -266,28 +286,15 @@ func writeQualityHistory(ctx context.Context, store Store, item *managedAccount,
 		}
 		start, _, _ := adminapi.ParseSampleKey(window.FirstSample)
 		end, _, _ := adminapi.ParseSampleKey(window.LastSample)
-		historyRule := rule
-		// History rows describe one completed window. The account-level
-		// scheduler still uses the configured multi-window TTFT average, while
-		// this diagnostic result evaluates the window's own TTFT sample.
-		historyRule.FirstTokenPeriods = 1
-		bad, known, reason := qualityMeasurement(historyRule, window, window.AverageFirstTokenMs, window.FirstTokenSamples/config.QualityWindowRequests)
-		if rule.MinCacheRatio == 0 && rule.MaxAverageFirstTokenMs == 0 {
-			known, reason = false, "未配置缓存或首字时间质量条件"
-		}
-		result := "unknown"
-		if known {
-			if bad {
-				result = "abnormal"
-			} else {
-				result = "healthy"
-			}
-		}
+		summary := qualityGrade(rule.QualityGrades, window)
+		result := summary.Key
 		entry := QualityWindowHistory{WindowStart: start.UTC(), WindowEnd: end.UTC(), RecordedAt: now.UTC(),
 			Requests: window.Requests, MinInputTokens: window.MinInputTokens,
 			ExcludedSmallRequests: window.ExcludedSmallRequests, ExcludedUnknownRequests: window.ExcludedUnknownRequests,
 			CacheRatio: window.CacheRatio, AverageFirstTokenMs: window.AverageFirstTokenMs, FirstTokenSamples: window.FirstTokenSamples,
-			Models: modelDetails(window.Models), Result: result, Reason: reason}
+			QualityGrade: result, ExcellentRequests: summary.Excellent, GoodRequests: summary.Good, FairRequests: summary.Fair,
+			AbnormalRequests: summary.Abnormal, UnknownRequests: summary.Unknown, QualifiedRequests: summary.Qualified,
+			Models: modelDetails(window.Models), Result: result, Reason: summary.Reason}
 		next.History = append([]QualityWindowHistory{entry}, next.History[:min(qualityHistoryLimit-1, len(next.History))]...)
 		next.LastSample = window.LastSample
 	}
@@ -307,59 +314,71 @@ func evaluateQuality(r *ActionRecord, item *managedAccount, rule config.Rule, no
 	if row.quality == nil || !row.quality.WindowKnown {
 		return false, false
 	}
-	freshBad := false
-	freshWindow := false
 	after := latestSample(r.QualityLegacyAnchor, r.LastQualityWindow)
 	for _, window := range item.qualityWindows {
 		if !freshQualityWindow(window, after) {
 			continue
 		}
-		freshWindow = true
-		appendFirstTokenWindow(r, window)
 		after, r.LastQualityWindow, r.QualityEvaluatedAt = window.LastSample, window.LastSample, &now
-		averageFirstTokenMs, _, firstTokenWindowCount := firstTokenSummary(r, []adminapi.QualityWindow{window}, firstTokenPeriods(rule))
-		bad, known, reason := qualityMeasurement(rule, window, averageFirstTokenMs, firstTokenWindowCount)
-		if !bad && rule.MaxAverageFirstTokenMs > 0 && firstTokenWindowCount < firstTokenPeriods(rule) {
-			if window.FirstTokenSamples != config.QualityWindowRequests || window.AverageFirstTokenMs == nil {
-				known = false
-				reason = fmt.Sprintf("平均首字时间等待 %d 个完整周期，当前 %d 个", firstTokenPeriods(rule), firstTokenWindowCount)
-			} else {
-				// A fully sampled window can provisionally satisfy recovery while
-				// the rolling TTFT average warms up; cache faults still confirm alone.
-				r.QualityReason, freshBad = reason, false
-				if r.BadWindows != 0 {
-					r.BadWindows, r.QualityBadSince = 0, nil
-				}
-				r.ProvisionalGoodWindows++
-				continue
-			}
-		}
-		r.QualityReason, freshBad = reason, known && bad
+		// A complete account window is the unit of quality and fault
+		// confirmation. Cache and TTFT are evaluated together for this window.
+		bad, known, reason, _ := qualityMeasurement(rule, window)
+		r.QualityReason = reason
 		switch {
 		case !known:
 			// An unknown completed window cannot continue either streak.
-			r.BadWindows, r.GoodWindows, r.ProvisionalGoodWindows, r.QualityBadSince = 0, 0, 0, nil
+			r.BadWindows, r.GoodWindows = 0, 0
 		case bad:
-			if r.BadWindows == 0 {
-				r.QualityBadSince = &now
+			r.BadWindows, r.GoodWindows = r.BadWindows+1, 0
+			if r.BadWindows >= triggerWindows(rule) {
+				row.Reason = fmt.Sprintf("%s，账号连续 %d 个不重叠窗口异常", r.QualityReason, r.BadWindows)
+				return true, false
 			}
-			r.BadWindows, r.GoodWindows, r.ProvisionalGoodWindows = r.BadWindows+1, 0, 0
 		default:
-			r.BadWindows, r.GoodWindows, r.QualityBadSince = 0, r.GoodWindows+1, nil
-			r.ProvisionalGoodWindows++
+			r.BadWindows, r.GoodWindows = 0, r.GoodWindows+1
 		}
 	}
-	if (freshBad || !freshWindow) && r.BadWindows >= triggerWindows(rule) && r.QualityBadSince != nil &&
-		now.Sub(*r.QualityBadSince) >= time.Duration(confirmationSeconds(rule))*time.Second {
-		row.Reason = fmt.Sprintf("%s，账号连续 %d 个不重叠窗口异常", r.QualityReason, r.BadWindows)
-		return true, false
-	}
-	if recovering && rule.MaxAverageFirstTokenMs > 0 && r.ProvisionalGoodWindows >= recoveryWindows(rule) &&
-		row.FirstTokenPeriodAverage != nil && *row.FirstTokenPeriodAverage <= rule.MaxAverageFirstTokenMs &&
-		row.FirstTokenWindows >= firstTokenPeriods(rule) {
-		return false, true
-	}
 	return false, recovering && r.GoodWindows >= recoveryWindows(rule)
+}
+
+func freshInstantEviction(item *managedAccount, rule config.Rule) (sample, reason string) {
+	r, current := item.record, item.row.quality
+	if !rule.InstantEvictionEnabled || current == nil || !current.WindowKnown ||
+		(r.FailureKind != "" && r.RecoveryStartedAt == nil) {
+		return "", ""
+	}
+	after := latestSample(r.LastQualityWindow, r.LastBadSample)
+	for _, window := range item.qualityWindows {
+		if freshQualityWindow(window, r.LastQualityWindow) && (after == "" || sampleAfter(window.LastSample, after)) {
+			if failed, reason := instantEviction(&window, rule); failed {
+				return window.LastSample, reason
+			}
+		}
+	}
+	if current.LastSample != "" && (after == "" || sampleAfter(current.LastSample, after)) {
+		if failed, reason := instantEviction(current, rule); failed {
+			return current.LastSample, reason
+		}
+	}
+	return "", ""
+}
+
+func instantEviction(window *adminapi.QualityWindow, rule config.Rule) (bool, string) {
+	if !rule.InstantEvictionEnabled || window == nil {
+		return false, ""
+	}
+	failed, reason := window.RecentQualityEviction(rule.InstantEvictionSamples, rule.InstantEvictionHits,
+		rule.InstantEvictionCacheRatio, int64(rule.InstantEvictionTTFTMs))
+	if !failed {
+		return false, ""
+	}
+	message := fmt.Sprintf("实时切除：%d 次滚动窗口内命中 %d 次", rule.InstantEvictionSamples, rule.InstantEvictionHits)
+	if strings.Contains(reason, "cache") {
+		message += fmt.Sprintf("（单次缓存 < %.1f%%）", rule.InstantEvictionCacheRatio*100)
+	} else {
+		message += fmt.Sprintf("（单次首字 > %d ms）", rule.InstantEvictionTTFTMs)
+	}
+	return true, message
 }
 
 func modelDetails(models []adminapi.QualityModelUsage) []adminapi.QualityModelUsage {
@@ -369,12 +388,12 @@ func modelDetails(models []adminapi.QualityModelUsage) []adminapi.QualityModelUs
 	return models
 }
 
-func fillQualityStatus(row *AccountStatus, r *ActionRecord, saved *accountQualityHistory) {
+func fillQualityStatus(row *AccountStatus, r *ActionRecord, saved *accountQualityHistory, rule config.Rule) {
 	if row.quality == nil && (saved == nil || len(saved.History) == 0) {
 		return
 	}
 	status := &QualityStatus{MinInputTokens: row.MinInputTokens,
-		History: []QualityWindowHistory{}, Models: []adminapi.QualityModelUsage{}, FirstTokenPeriods: row.FirstTokenPeriods,
+		History: []QualityWindowHistory{}, Models: []adminapi.QualityModelUsage{},
 		Reason: "未到达已知窗口边界，当前窗口不可确认"}
 	if saved != nil && len(saved.History) != 0 {
 		status.History = saved.History
@@ -382,19 +401,22 @@ func fillQualityStatus(row *AccountStatus, r *ActionRecord, saved *accountQualit
 	if w := row.quality; w != nil {
 		status.Requests, status.FirstTokenSamples, status.CacheRatio, status.AverageFirstTokenMs =
 			w.Requests, w.FirstTokenSamples, w.CacheRatio, w.AverageFirstTokenMs
-		status.FirstTokenPeriodAverage = row.FirstTokenPeriodAverage
-		status.FirstTokenPeriodSamples = row.FirstTokenPeriodSamples
-		status.FirstTokenWindows = row.FirstTokenWindows
 		status.MinInputTokens, status.ExcludedSmallRequests, status.ExcludedUnknownRequests =
 			w.MinInputTokens, w.ExcludedSmallRequests, w.ExcludedUnknownRequests
 		status.WindowKnown, status.Models = w.WindowKnown, modelDetails(w.Models)
+		summary := qualityGrade(rule.QualityGrades, *w)
+		status.QualityGrade, status.ExcellentRequests, status.GoodRequests, status.FairRequests = summary.Key, summary.Excellent, summary.Good, summary.Fair
+		status.AbnormalRequests, status.UnknownRequests, status.QualifiedRequests = summary.Abnormal, summary.Unknown, summary.Qualified
+		status.InstantWindow, status.InstantHits = row.InstantEvictionWindow, row.InstantEvictionHits
+		status.InstantCacheRatio, status.InstantTTFTMs = row.InstantEvictionCache, row.InstantEvictionTTFTMs
+		status.InstantTrigger = row.InstantEvictionTrigger
 		if w.WindowKnown {
-			status.Reason = "等待账号完整质量窗口或确认时间"
+			status.Reason = "等待账号完整质量窗口"
 		}
 	}
 	if r != nil {
 		status.BadWindows, status.GoodWindows, status.LastEvaluatedAt = r.BadWindows, r.GoodWindows, r.QualityEvaluatedAt
-		if status.WindowKnown && r.QualityReason != "" {
+		if r.QualityReason != "" {
 			status.Reason = r.QualityReason
 		}
 	}

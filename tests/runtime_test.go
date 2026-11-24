@@ -172,7 +172,8 @@ func TestRealPluginProcessHandshakeForwardAndDurableManagement(t *testing.T) {
 				_ = json.NewDecoder(r.Body).Decode(&input)
 				priority, writes = input.Priority, writes+1
 			}
-			data = map[string]any{"id": 7, "name": "fixture", "platform": "openai", "type": "apikey", "status": "active", "schedulable": schedulable, "priority": priority, "rate_multiplier": 2}
+			data = map[string]any{"id": 7, "name": "fixture", "platform": "openai", "type": "apikey", "status": "active", "schedulable": schedulable, "priority": priority, "rate_multiplier": 2,
+				"credentials": map[string]any{"api_key": "must-not-leak", "base_url": "https://relay.example.com/v1"}}
 		case r.URL.Path == "/api/v1/admin/usage":
 			usageReads++
 			data = map[string]any{"items": []any{}}
@@ -254,6 +255,15 @@ func TestRealPluginProcessHandshakeForwardAndDurableManagement(t *testing.T) {
 	health, err = transport.Health(ctx, &pluginv1.HealthRequest{})
 	if err != nil || !health.Healthy || bytes.Contains([]byte(health.StatusJson), []byte("fixture-key")) {
 		t.Fatal("unsafe status or broken health")
+	}
+	var accountStatus struct {
+		Accounts []struct {
+			BaseURL string `json:"base_url"`
+		} `json:"accounts"`
+	}
+	if json.Unmarshal([]byte(health.StatusJson), &accountStatus) != nil || len(accountStatus.Accounts) != 1 ||
+		accountStatus.Accounts[0].BaseURL != "https://relay.example.com/v1" {
+		t.Fatalf("account address unavailable in runtime status: %s", health.StatusJson)
 	}
 	_ = os.Remove(binary) // process may still hold executable on Windows; TempDir cleanup follows Kill
 }

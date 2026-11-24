@@ -32,6 +32,22 @@ type Account struct {
 	RateLimitResetAt       *time.Time `json:"rate_limit_reset_at"`
 	OverloadUntil          *time.Time `json:"overload_until"`
 	TempUnschedulableUntil *time.Time `json:"temp_unschedulable_until"`
+	Credentials            struct {
+		BaseURL string `json:"base_url"`
+	} `json:"credentials"`
+}
+
+func (a Account) BaseURL() string {
+	value := strings.TrimSpace(a.Credentials.BaseURL)
+	if value == "" {
+		return ""
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" ||
+		parsed.User != nil || parsed.Fragment != "" {
+		return ""
+	}
+	return value
 }
 
 func (a Account) Active(now time.Time) bool {
@@ -130,6 +146,38 @@ type QualityWindow struct {
 	ExcludedSmallRequests   int
 	ExcludedUnknownRequests int
 	Models                  []QualityModelUsage
+	Recent                  []QualitySample
+}
+
+type QualitySample struct {
+	CacheRatio   float64
+	FirstTokenMs *int64
+}
+
+// RecentQualityEviction checks consecutive rolling windows newest-first. A hit
+// is one request below cacheLimit or above ttftLimit; an absent TTFT is not a hit.
+func (w QualityWindow) RecentQualityEviction(size, hits int, cacheLimit float64, ttftLimit int64) (bool, string) {
+	if size < 1 || hits < 1 || hits > size || len(w.Recent) < size {
+		return false, ""
+	}
+	for end := len(w.Recent); end >= size; end-- {
+		cacheHits, ttftHits := 0, 0
+		for _, sample := range w.Recent[end-size : end] {
+			if sample.CacheRatio < cacheLimit {
+				cacheHits++
+			}
+			if sample.FirstTokenMs != nil && *sample.FirstTokenMs > ttftLimit {
+				ttftHits++
+			}
+		}
+		if cacheHits >= hits {
+			return true, fmt.Sprintf("cache below %.1f%% hit %d/%d", cacheLimit*100, hits, size)
+		}
+		if ttftHits >= hits {
+			return true, fmt.Sprintf("TTFT above %d ms hit %d/%d", ttftLimit, hits, size)
+		}
+	}
+	return false, ""
 }
 
 type QualityModelUsage struct {
@@ -165,7 +213,7 @@ func (s *qualitySamples) add(u Usage, total int64) {
 func (s *qualitySamples) averages() (cache, ttft *float64) {
 	cache = qualityCacheAverage(s.cache[:s.requests])
 	if s.ttftAvailable == s.requests {
-		ttft = qualityAverage(s.ttft[:s.ttftAvailable])
+		ttft = qualityTTFTAverage(s.ttft[:s.ttftAvailable])
 	}
 	return cache, ttft
 }
@@ -182,13 +230,9 @@ func qualityCacheAverage(values []*big.Rat) *float64 {
 	return &mean
 }
 
-func qualityAverage(values []int64) *float64 {
+func qualityTTFTAverage(values []int64) *float64 {
 	if len(values) == 0 {
 		return nil
-	}
-	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
-	if len(values) == config.QualityWindowRequests {
-		values = values[2 : len(values)-2]
 	}
 	sum := new(big.Int)
 	for _, value := range values {
@@ -419,7 +463,7 @@ func sampleKey(u Usage) string {
 // QualityPredecessors recovers the most recent sealed windows from a capped scan
 // whose decision boundary is still visible. Only windows with their preceding
 // boundary in the scan have trustworthy request and exclusion counts.
-func (w Window) QualityPredecessors(since time.Time, through string, limit int) []QualityWindow {
+func (w Window) QualityPredecessors(since time.Time, through string, limit int, maxAges ...time.Duration) []QualityWindow {
 	at, id, ok := ParseSampleKey(through)
 	if !ok || limit <= 0 {
 		return nil
@@ -454,13 +498,13 @@ func (w Window) QualityPredecessors(since time.Time, through string, limit int) 
 		return nil
 	}
 	w.qualityRows = w.qualityRows[first:]
-	w.SealQuality(since, sampleKey(boundary))
+	w.SealQuality(since, sampleKey(boundary), maxAges...)
 	return w.QualityWindows
 }
 
 // SealQuality replays the validated usage batch oldest-first after the account's
 // durable cursor. The latest verified boundary is required to align a capped scan.
-func (w *Window) SealQuality(since time.Time, after string) {
+func (w *Window) SealQuality(since time.Time, after string, maxAges ...time.Duration) {
 	if !w.qualityRead {
 		return
 	}
@@ -475,9 +519,19 @@ func (w *Window) SealQuality(since time.Time, after string) {
 	if !known {
 		return
 	}
+	maxAge := time.Duration(0)
+	if len(maxAges) > 0 {
+		maxAge = maxAges[0]
+	}
 	type modelKey struct{ model, requestType string }
 	samples := qualitySamples{}
 	models := map[modelKey]*qualityTotals{}
+	var windowStart time.Time
+	resetCurrent := func() {
+		current = QualityWindow{MinInputTokens: w.MinInputTokens, WindowKnown: true}
+		samples, models = qualitySamples{}, map[modelKey]*qualityTotals{}
+		windowStart = time.Time{}
+	}
 	finish := func() {
 		// A missing TTFT never makes an otherwise complete account window
 		// look healthy. Per-model averages are diagnostic and show their sample counts.
@@ -510,13 +564,26 @@ func (w *Window) SealQuality(since time.Time, after string) {
 			countExcluded(capacityKnown, &current.ExcludedSmallRequests, &current.ExcludedUnknownRequests)
 			continue
 		}
+		if current.Requests > 0 && maxAge > 0 && u.CreatedAt.Sub(windowStart) > maxAge {
+			// An incomplete window that spans too long is discarded. Start a
+			// fresh window at this eligible request so sparse traffic cannot
+			// combine observations from distant periods.
+			resetCurrent()
+		}
 		sample := sampleKey(u)
 		if current.Requests == 0 {
 			current.FirstSample = sample
+			windowStart = u.CreatedAt
 		}
 		current.LastSample = sample
 		current.Requests++
 		samples.add(u, total)
+		current.Recent = append(current.Recent, QualitySample{
+			CacheRatio: float64(*u.CacheReadTokens) / float64(total), FirstTokenMs: u.FirstTokenMs,
+		})
+		if len(current.Recent) > config.QualityWindowRequests {
+			current.Recent = current.Recent[len(current.Recent)-config.QualityWindowRequests:]
+		}
 		key := modelKey{u.Model, u.RequestType}
 		if models[key] == nil {
 			models[key] = &qualityTotals{}
@@ -525,8 +592,7 @@ func (w *Window) SealQuality(since time.Time, after string) {
 		if current.Requests == config.QualityWindowRequests {
 			finish()
 			w.QualityWindows = append(w.QualityWindows, current)
-			current = QualityWindow{MinInputTokens: w.MinInputTokens, WindowKnown: true}
-			samples, models = qualitySamples{}, map[modelKey]*qualityTotals{}
+			resetCurrent()
 		}
 	}
 	finish()

@@ -122,8 +122,12 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 		if r.Group != item.setting.Group || r.Platform != a.Platform || policyDiffersForHealth(r.Policy, rule) {
 			resetHealth(r)
 			r.SampleSince = &now
+		} else if r.Policy.QualityGrades == (config.QualityGrades{}) {
+			// Legacy decisions do not count toward a grade streak.
+			r.BadWindows, r.GoodWindows, r.QualityReason = 0, 0, ""
 		}
 		r.Group, r.Platform, r.Policy = item.setting.Group, a.Platform, rule
+		r.RecoveryDeadline = nil // Upgraded trials no longer have an observation deadline.
 		item.priority = c.GroupPriority(a.Platform, item.setting.Group)
 		if item.setting.Group == "temporary" {
 			row.State, row.Reason = "temporary", "临时组不参与调用，优先级固定为 99"
@@ -202,13 +206,13 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 			} else if r.HoldUntil != nil {
 				r.HoldUntil = nil
 			}
-			if r.RecoveryTrial && r.RecoveryStartedAt != nil && now.Sub(*r.RecoveryStartedAt) >= time.Duration(recoverySeconds(rule))*time.Second && row.Complete && row.Requests == config.QualityWindowRequests {
+			if r.RecoveryTrial && row.Complete && row.Requests == config.QualityWindowRequests {
 				finishRecovery(r)
 			}
 			item.eligible, item.schedulable = true, true
-			row.State, row.Reason = "ready", "常开组持续开启；与普通调用组独立调度"
+			row.State, row.Reason = "ready", "常用组持续开启；与普通调用组独立调度"
 			if r.RecoveryTrial {
-				row.State, row.Reason = "recovering", "常开组已清理临时状态，保持开启并等待新的成功调用确认稳定"
+				row.State, row.Reason = "recovering", "常用组已清理临时状态，保持开启并等待新的成功调用确认稳定"
 			}
 			continue
 		}
@@ -220,6 +224,19 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 			}
 			item.managed = true
 			continue
+		}
+		if row.quality != nil {
+			row.InstantEvictionWindow, row.InstantEvictionHits = rule.InstantEvictionSamples, rule.InstantEvictionHits
+			cacheRatio := rule.InstantEvictionCacheRatio
+			row.InstantEvictionCache, row.InstantEvictionTTFTMs = &cacheRatio, rule.InstantEvictionTTFTMs
+			if sample, reason := freshInstantEviction(item, rule); sample != "" {
+				recordFailure(r, "quality", reason, now, rule)
+				row.InstantEvictionTrigger = reason
+				r.LastBadSample = sample
+				row.State, row.Reason, row.RecoveryAt = "paused", r.Reason, r.HoldUntil
+				item.managed = true
+				continue
+			}
 		}
 		if r.HoldUntil != nil || r.RecoveryTrial || r.FailureKind != "" {
 			item.candidate = true
@@ -237,47 +254,26 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 					item.candidate = false
 					continue
 				}
-				if healthy && now.Sub(*r.RecoveryStartedAt) >= time.Duration(recoverySeconds(rule))*time.Second {
+				if healthy {
 					finishRecovery(r)
 					item.candidate = false
 					row.State, row.Reason = "ready", "恢复观察通过，已回到原组正常调度"
 					logEvent(ledger, a.ID, a.Name, "recovered", row.Reason, now)
-				} else if r.RecoveryDeadline != nil && !now.Before(*r.RecoveryDeadline) {
-					// No traffic or incomplete samples are not additional account faults.
-					until := now.Add(retryBackoff(rule.CooldownSeconds, r.DegradationLevel))
-					r.HoldUntil, r.RecoveryTrial, r.RecoveryStartedAt, r.RecoveryDeadline = &until, false, nil, nil
-					r.Reason = "恢复观察期内有效健康样本不足，延后再次尝试；未增加故障次数"
-					row.State, row.Reason, row.RecoveryAt = "paused", r.Reason, &until
-					item.candidate = false
-					continue
 				}
 			}
 		} else {
-			start := ledger.SamplingSince
-			if r.SampleSince != nil {
-				start = *r.SampleSince
-			}
-			if !now.Before(start.Add(time.Duration(confirmationSeconds(rule)) * time.Second)) {
-				failed, _ := evaluateQuality(r, item, rule, now, false)
-				if failed {
-					recordFailure(r, "quality", row.Reason, now, rule)
-					row.State, row.Reason, row.RecoveryAt = "paused", r.Reason, r.HoldUntil
-					item.managed = true
-					continue
-				}
-			} else {
-				// Persist the boundary even if saving diagnostic history fails.
-				for _, window := range item.qualityWindows {
-					if freshQualityWindow(window, latestSample(r.QualityLegacyAnchor, r.LastQualityWindow)) {
-						r.LastQualityWindow = window.LastSample
-					}
-				}
+			failed, _ := evaluateQuality(r, item, rule, now, false)
+			if failed {
+				recordFailure(r, "quality", row.Reason, now, rule)
+				row.State, row.Reason, row.RecoveryAt = "paused", r.Reason, r.HoldUntil
+				item.managed = true
+				continue
 			}
 			row.State, row.Reason = "sampling", fmt.Sprintf("等待账号 %d 次有效调用组成完整窗口", config.QualityWindowRequests)
 			if r.BadWindows > 0 {
 				row.State, row.Reason = "pending", fmt.Sprintf("质量异常待确认：%d / %d 个独立窗口；%s", r.BadWindows, triggerWindows(rule), r.QualityReason)
 			} else if r.GoodWindows > 0 {
-				row.State, row.Reason = "ready", "质量窗口健康，可参与本组调度"
+				row.State, row.Reason = "ready", r.QualityReason+"，可参与本组调度"
 			}
 		}
 		item.eligible = true
@@ -291,8 +287,8 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 		}
 	}
 	var fallback *managedAccount
-	if c.AutomationEnabled && !ledger.FallbackTriggered {
-		fallback = fallbackCandidate(items, winners, candidates, unknownPlatforms, now)
+	if c.AutomationEnabled {
+		fallback = fallbackCandidate(items, winners, candidates, unknownPlatforms, ledger, now)
 	}
 	if fallback != nil {
 		fallback.candidate, fallback.eligible = true, true
@@ -307,7 +303,7 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 		if rule.ExclusiveRateBelow <= 0 || item.row.EffectiveRate == nil || *item.row.EffectiveRate >= rule.ExclusiveRateBelow {
 			continue
 		}
-		if reason := exclusiveExitReason(rule, item.row); reason != "" {
+		if reason := exclusiveExitReason(rule, item); reason != "" {
 			item.row.Reason = joinError(item.row.Reason, reason)
 			continue
 		}
@@ -367,7 +363,7 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 			continue
 		}
 		if chosen := exclusive[item.account.Platform]; item.setting.Group == "excellent" && chosen != nil && chosen != item {
-			item.row.State, item.row.Reason = "exclusive_wait", "优秀组低倍率账号独占调用"
+			item.row.State, item.row.Reason = "exclusive_wait", "优先组低倍率账号独占调用"
 			continue
 		}
 		item.schedulable = true
@@ -439,16 +435,6 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 			return err
 		}
 	}
-	if c.AutomationEnabled {
-		for _, item := range items {
-			if r := item.record; r != nil && item.row.quality != nil && item.row.quality.WindowKnown {
-				// Keep observational windows even during warmup and in the always-on group.
-				for _, window := range item.qualityWindows {
-					appendFirstTokenWindow(r, window)
-				}
-			}
-		}
-	}
 	return save(ctx, store, ledger)
 }
 
@@ -472,25 +458,20 @@ func selectWinner(winners map[string]int, platform string, rank int) {
 
 const frequentSwitchThreshold = 3
 
-func reserveAccountFailed(item *managedAccount) bool {
-	if item.setting.Group != "reserve" || !item.readOK || !item.selected || item.account.Type != "apikey" ||
-		item.restoring || (item.setting.DesiredSchedulable != nil && !*item.setting.DesiredSchedulable) ||
-		(item.record != nil && item.record.Phase == "manual_change") {
-		return false
-	}
-	if item.record != nil && item.record.AccountFault {
-		return true
-	}
-	switch item.row.State {
-	case "account_error", "paused", "deprioritized", "temporary_retry", "unavailable":
-		return true
-	default:
-		return item.record != nil && item.record.FailureKind != "" && item.record.HoldUntil != nil
-	}
-}
-
 func fallbackCandidate(items []*managedAccount, winners map[string]int, recoveryCandidates map[string]*managedAccount,
-	unknownPlatforms map[string]bool, now time.Time) *managedAccount {
+	unknownPlatforms map[string]bool, ledger *Ledger, now time.Time) *managedAccount {
+	backoffStarted := map[string]bool{}
+	for _, item := range items {
+		if item.record == nil || !fallbackAttempted(ledger, item.account.Platform, item.account.ID) || item.record.LastFailureAt == nil {
+			continue
+		}
+		// Do not open the next fallback in the same cycle that the previous
+		// trial failed. The next poll confirms the failed account is closed and
+		// in backoff before another account is allowed to recover.
+		if item.record.LastFailureAt.Equal(now) {
+			backoffStarted[item.account.Platform] = true
+		}
+	}
 	for _, item := range items {
 		if item.record == nil || !item.record.FallbackPending {
 			continue
@@ -503,25 +484,10 @@ func fallbackCandidate(items []*managedAccount, winners map[string]int, recovery
 		}
 		return item
 	}
-	tailRanks := map[string]int{}
-	for _, item := range items {
-		if !selectedCallAccount(item) {
-			continue
-		}
-		if groupRank(item.setting.Group) > tailRanks[item.account.Platform] {
-			tailRanks[item.account.Platform] = groupRank(item.setting.Group)
-		}
-	}
-	reserveFailed := map[string]bool{}
-	for _, item := range items {
-		if selectedCallAccount(item) && groupRank(item.setting.Group) == tailRanks[item.account.Platform] && accountFailed(item) {
-			reserveFailed[item.account.Platform] = true
-		}
-	}
 	candidates := []*managedAccount{}
 	for _, item := range items {
 		platform := item.account.Platform
-		if !reserveFailed[platform] || unknownPlatforms[platform] || unknownPlatforms["*"] {
+		if backoffStarted[platform] || unknownPlatforms[platform] || unknownPlatforms["*"] {
 			continue
 		}
 		if _, hasWinner := winners[platform]; hasWinner {
@@ -531,7 +497,8 @@ func fallbackCandidate(items []*managedAccount, winners map[string]int, recovery
 			continue // The platform already has a host-confirmed recovery trial in flight.
 		}
 		if !item.readOK || !item.selected || item.account.Type != "apikey" || item.restoring || item.record == nil ||
-			groupRank(item.setting.Group) >= tailRanks[platform] || item.record.AccountFault || item.record.Phase == "manual_change" ||
+			!item.setting.Fallback || fallbackAttempted(ledger, platform, item.account.ID) || ledger.FallbackAttempts[platform] >= 2 ||
+			item.record.AccountFault || item.record.Phase == "manual_change" ||
 			(item.setting.DesiredSchedulable != nil && !*item.setting.DesiredSchedulable) || !item.account.Active(now) ||
 			item.account.Schedulable || item.record.RecoveryStartedAt != nil || item.row.Error != "" || item.row.EffectiveRate == nil ||
 			(item.record.Policy.MaxRateMultiplier > 0 && *item.row.EffectiveRate > item.record.Policy.MaxRateMultiplier) {
@@ -544,11 +511,11 @@ func fallbackCandidate(items []*managedAccount, winners map[string]int, recovery
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		left, right := candidates[i], candidates[j]
-		if groupRank(left.setting.Group) != groupRank(right.setting.Group) {
-			return groupRank(left.setting.Group) < groupRank(right.setting.Group)
-		}
 		if left.priority != right.priority {
 			return left.priority < right.priority
+		}
+		if left.account.Priority != right.account.Priority {
+			return left.account.Priority < right.account.Priority
 		}
 		return left.account.ID < right.account.ID
 	})
@@ -565,25 +532,34 @@ func selectedCallAccount(item *managedAccount) bool {
 		(item.record == nil || item.record.Phase != "manual_change")
 }
 
-func accountFailed(item *managedAccount) bool {
-	if item.record != nil && item.record.AccountFault {
-		return true
-	}
-	switch item.row.State {
-	case "account_error", "paused", "deprioritized", "temporary_retry", "unavailable":
-		return true
-	default:
-		return item.record != nil && item.record.FailureKind != "" && item.record.HoldUntil != nil
-	}
-}
-
 func triggerFallback(ledger *Ledger, item *managedAccount, now time.Time) {
+	if ledger.FallbackAttempts == nil {
+		ledger.FallbackAttempts = map[string]int{}
+	}
+	if ledger.FallbackAttempted == nil {
+		ledger.FallbackAttempted = map[string][]int64{}
+	}
+	platform := item.account.Platform
+	ledger.FallbackAttempts[platform]++
+	ledger.FallbackAttempted[platform] = append(ledger.FallbackAttempted[platform], item.account.ID)
 	ledger.FallbackTriggered = true
 	ledger.FallbackAt = &now
-	ledger.FallbackReason = "备用组账号异常，前序账号尚未恢复，已从最前有效组发起一次托底试运行"
+	ledger.FallbackReason = fmt.Sprintf("平台 %s 托底第 %d/2 个账号开始试运行；按组优先级、组内优先级和账号 ID 顺序串行尝试", platform, ledger.FallbackAttempts[platform])
 	item.record.RecoveryAttempts++
 	item.record.LastRecoveryAttempt = now
 	logEvent(ledger, item.row.ID, item.row.Name, "fallback", ledger.FallbackReason, now)
+}
+
+func fallbackAttempted(ledger *Ledger, platform string, id int64) bool {
+	if ledger == nil {
+		return false
+	}
+	for _, attempted := range ledger.FallbackAttempted[platform] {
+		if attempted == id {
+			return true
+		}
+	}
+	return false
 }
 
 // Switches measure confirmed changes in the preferred ordinary account, not actual requests.
@@ -658,19 +634,8 @@ func monitoringSummary(ledger *Ledger, c config.Config, items []*managedAccount,
 }
 
 func triggerWindows(r config.Rule) int  { return max(2, r.TriggerSamples) }
-func recoveryWindows(r config.Rule) int { return max(2, r.RecoverySamples) }
-func confirmationSeconds(r config.Rule) int {
-	if r.ConfirmationSeconds < 60 {
-		return 180
-	}
-	return r.ConfirmationSeconds
-}
-func recoverySeconds(r config.Rule) int {
-	if r.RecoverySeconds < 60 {
-		return 300
-	}
-	return r.RecoverySeconds
-}
+func recoveryWindows(r config.Rule) int { return 1 }
+func recoverySeconds(r config.Rule) int { return 0 }
 func retryBackoff(baseSeconds, level int) time.Duration {
 	delay := time.Duration(max(30, baseSeconds)) * time.Second
 	for i := 1; i < level && delay < 24*time.Hour; i++ {
@@ -721,8 +686,7 @@ func startTrial(item *managedAccount, since, now time.Time, rule config.Rule) {
 	rememberPriorQualityHistory(r, item, since)
 	r.HoldUntil, r.SampleSince, r.RecoveryStartedAt = nil, &now, &now
 	r.LastTemporaryState = ""
-	deadline := now.Add(time.Duration(max(600, recoverySeconds(rule)*3)) * time.Second)
-	r.RecoveryDeadline, r.RecoveryTrial = &deadline, true
+	r.RecoveryDeadline, r.RecoveryTrial = nil, true
 	cursor := r.LastQualityWindow
 	resetQualityProgress(r)
 	r.LastQualityWindow = cursor
@@ -730,8 +694,8 @@ func startTrial(item *managedAccount, since, now time.Time, rule config.Rule) {
 }
 func setRecoveryStatus(item *managedAccount) {
 	item.row.State = "recovering"
-	item.row.Reason = fmt.Sprintf("原组优先级 %d 恢复试运行；健康窗口 %d / %d；后备组保持开启",
-		item.priority, item.record.GoodWindows, recoveryWindows(item.record.Policy))
+	item.row.Reason = fmt.Sprintf("原组优先级 %d 恢复试运行；一个完整窗口达到一般或以上后确认恢复；后备组保持开启",
+		item.priority)
 }
 func finishRecovery(r *ActionRecord) {
 	r.FailureKind, r.Reason = "", ""
@@ -752,6 +716,10 @@ func updateRecordStatus(ledger *Ledger, item *managedAccount, now time.Time) {
 func fillRecordDetails(row *AccountStatus, r *ActionRecord) {
 	row.StatusSince = &r.StatusSince
 	row.QualityBadWindows, row.QualityGoodWindows = r.BadWindows, r.GoodWindows
+	policy := config.NormalizeRule(r.Policy)
+	row.InstantEvictionWindow, row.InstantEvictionHits = policy.InstantEvictionSamples, policy.InstantEvictionHits
+	cacheRatio := policy.InstantEvictionCacheRatio
+	row.InstantEvictionCache, row.InstantEvictionTTFTMs = &cacheRatio, policy.InstantEvictionTTFTMs
 	row.FailureKind, row.FailureCount = r.FailureKind, r.FailureCount
 	row.TemporaryFailures, row.RecoveryAttempts, row.RecoveryFailures = r.TemporaryFailures, r.RecoveryAttempts, r.RecoveryFailures
 	row.LastFailureAt, row.NextRetryAt = r.LastFailureAt, r.HoldUntil
@@ -769,6 +737,8 @@ func clearHealthDetails(row *AccountStatus) {
 	row.FailureKind, row.DegradedTo = "", ""
 	row.FailureCount, row.TemporaryFailures, row.RecoveryAttempts, row.RecoveryFailures, row.DegradationLevel = 0, 0, 0, 0, 0
 	row.QualityBadWindows, row.QualityGoodWindows = 0, 0
+	row.InstantEvictionWindow, row.InstantEvictionHits = 0, 0
+	row.InstantEvictionCache, row.InstantEvictionTTFTMs, row.InstantEvictionTrigger = nil, 0, ""
 	row.RecoveryTrial, row.RecoveryStartedAt, row.RecoveryDeadline = false, nil, nil
 }
 
@@ -828,14 +798,13 @@ func (e *Engine) clearTemporary(ctx context.Context, api API, store Store, ledge
 	return nil
 }
 
-func exclusiveExitReason(rule config.Rule, row AccountStatus) string {
-	if rule.ExclusiveMinCacheRatio > 0 && row.Complete && row.Requests >= config.QualityWindowRequests &&
-		row.CacheRatio != nil && *row.CacheRatio < rule.ExclusiveMinCacheRatio {
-		return fmt.Sprintf("平均缓存命中比例 %.1f%% 低于独占下限 %.1f%%，退出独占并按本组规则调用", *row.CacheRatio*100, rule.ExclusiveMinCacheRatio*100)
+func exclusiveExitReason(rule config.Rule, item *managedAccount) string {
+	if item == nil || !item.row.Complete || item.row.Requests != config.QualityWindowRequests || len(item.qualityWindows) == 0 {
+		return ""
 	}
-	if rule.ExclusiveMaxAverageFirstTokenMs > 0 && row.FirstTokenPeriodAverage != nil && row.FirstTokenWindows >= firstTokenPeriods(rule) &&
-		*row.FirstTokenPeriodAverage > rule.ExclusiveMaxAverageFirstTokenMs {
-		return fmt.Sprintf("最近 %d 个首字时间周期均值 %.0f ms 超过独占上限 %.0f ms，退出独占并按本组规则调用", firstTokenPeriods(rule), *row.FirstTokenPeriodAverage, rule.ExclusiveMaxAverageFirstTokenMs)
+	summary := qualityGrade(rule.QualityGrades, item.qualityWindows[len(item.qualityWindows)-1])
+	if summary.Key == "abnormal" {
+		return fmt.Sprintf("最近完整质量窗口异常（%d/%d 达标），退出独占并按本组规则调用", summary.Qualified, config.QualityWindowRequests)
 	}
 	return ""
 }
@@ -1008,42 +977,4 @@ func (e *Engine) syncSchedule(ctx context.Context, api API, store Store, ledger 
 		item.row.Priority, item.row.Schedulable = r.OriginalPriority, r.OriginalSchedulable
 	}
 	return nil
-}
-
-// Missing metrics are unknown, not zero. Each condition can independently
-// trigger a hold; an unavailable cache metric does not hide a known slow TTFT.
-func evaluate(rule config.Rule, row AccountStatus) (bad, known bool, reason, sample string) {
-	known = true
-	if rule.MaxRateMultiplier > 0 {
-		if row.EffectiveRate == nil {
-			known = false
-		} else if *row.EffectiveRate > rule.MaxRateMultiplier {
-			return true, true, fmt.Sprintf("当前采用倍率 %.4g× 超过本组上限 %.4g×", *row.EffectiveRate, rule.MaxRateMultiplier), "rate:" + row.SampleKey
-		}
-	}
-	if rule.MinCacheRatio > 0 {
-		if !row.Complete || row.CacheRatio == nil || row.Requests < config.QualityWindowRequests {
-			known = false
-		} else if *row.CacheRatio < rule.MinCacheRatio {
-			return true, true, fmt.Sprintf("平均缓存命中比例 %.1f%% 低于本组下限 %.1f%%", *row.CacheRatio*100, rule.MinCacheRatio*100), "cache:" + row.SampleKey
-		}
-	}
-	if rule.MaxAverageFirstTokenMs > 0 {
-		average := row.FirstTokenPeriodAverage
-		if average == nil {
-			average = row.AverageFirstTokenMs
-		}
-		if average == nil || row.FirstTokenWindows < firstTokenPeriods(rule) {
-			known = false
-		} else if *average > rule.MaxAverageFirstTokenMs {
-			return true, true, fmt.Sprintf("最近 %d 个首字时间周期均值 %.0f ms 超过本组上限 %.0f ms", firstTokenPeriods(rule), *average, rule.MaxAverageFirstTokenMs), "ttft:" + row.FirstTokenSampleKey
-		}
-	}
-	if !known {
-		if rule.MaxRateMultiplier > 0 && row.EffectiveRate == nil {
-			return false, false, "有效倍率未知，等待上游倍率或设置固定倍率", ""
-		}
-		return false, false, "有效样本不足或采集不完整，等待监控数据", ""
-	}
-	return false, true, "本组异常条件未触发", ""
 }

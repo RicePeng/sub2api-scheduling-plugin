@@ -2,24 +2,34 @@
   'use strict';
 
   const groups = [
-    { id: 'always_on', name: '常开', priority: 5, color: '#a74439', soft: '#f8eae7', alwaysOn: true },
-    { id: 'excellent', name: '优秀', priority: 6, color: '#14775f', soft: '#e7f3ee', special: true },
-    { id: 'good', name: '良好', priority: 7, color: '#2e7b83', soft: '#e8f2f2' },
-    { id: 'general', name: '一般', priority: 8, color: '#966515', soft: '#f7f0df' },
-    { id: 'reserve', name: '备用', priority: 9, color: '#446f99', soft: '#ebf1f7' },
-    { id: 'temporary', name: '临时', priority: 99, color: '#a64c2c', soft: '#f8ece6', callable: false },
+    { id: 'always_on', name: '常用组', priority: 5, color: '#a74439', soft: '#f8eae7', alwaysOn: true },
+    { id: 'excellent', name: '优先组', priority: 6, color: '#14775f', soft: '#e7f3ee', special: true },
+    { id: 'good', name: '次选组', priority: 7, color: '#2e7b83', soft: '#e8f2f2' },
+    { id: 'general', name: '待选组', priority: 8, color: '#966515', soft: '#f7f0df' },
+    { id: 'reserve', name: '备用组', priority: 9, color: '#446f99', soft: '#ebf1f7' },
+    { id: 'temporary', name: '临时组', priority: 99, color: '#a64c2c', soft: '#f8ece6', callable: false },
   ];
   const callGroups = groups.filter((group) => group.callable !== false);
   const qualityWindowSize = 20;
-  const qualityAverageSize = 16;
-  const qualityAverageHint = '缓存比例取全部 20 次有效调用的均值。首字时间取中间 16 个值的均值。';
+  const qualityAverageSize = qualityWindowSize;
+  const qualityAverageHint = '缓存比例取全部 20 次有效调用的均值；首字时间取全部 20 次有效调用的均值。均值仅作诊断，质量等级按请求逐条分档，默认至少 16 次达标。';
+  const qualityGradeLabels = { healthy: '优秀', good: '良好', fair: '一般', abnormal: '异常', pending: '待评估' };
+  const defaultQualityGrades = {
+    healthy: { min_cache_ratio: .9, max_first_token_ms: 8000 },
+    good: { min_cache_ratio: .85, max_first_token_ms: 12000 },
+    fair: { min_cache_ratio: .8, max_first_token_ms: 20000 },
+  };
+  const rankedGrades = Object.keys(defaultQualityGrades);
   const confirmWindows = (count) => Math.max(2, Number(count) || 2);
   const groupPriorityDefaults = Object.fromEntries(groups.map(({ id, priority }) => [id, priority]));
   const knownPlatforms = ['openai', 'anthropic', 'gemini', 'vertex', 'antigravity', 'grok', 'deepseek', 'qwen', 'moonshot', 'zhipu', 'minimax', 'siliconflow', 'ollama', 'openrouter', 'openai_compatible'];
   const platformNames = { openai: 'OpenAI', anthropic: 'Anthropic', gemini: 'Gemini', vertex: 'Vertex', antigravity: 'Antigravity', grok: 'Grok', deepseek: 'DeepSeek', qwen: 'Qwen', moonshot: 'Moonshot', zhipu: '智谱', minimax: 'MiniMax', siliconflow: '硅基流动', ollama: 'Ollama', openrouter: 'OpenRouter', openai_compatible: 'OpenAI Compatible', unknown: '待识别' };
-  const defaultRule = (group) => ({ min_cache_ratio: .8, max_average_first_token_ms: 10000, first_token_periods: 5, exclusive_rate_below: group === 'excellent' ? .05 : 0,
+  const defaultRule = (group) => ({ min_cache_ratio: .8, max_average_first_token_ms: 10000, quality_window_seconds: 1800,
+    instant_eviction_enabled: true, instant_eviction_samples: 5, instant_eviction_ttft_ms: 60000,
+    instant_eviction_cache_ratio: .5, instant_eviction_hits: 3,
+    exclusive_rate_below: group === 'excellent' ? .05 : 0,
     exclusive_min_cache_ratio: .8, exclusive_max_average_first_token_ms: 10000, max_rate_multiplier: .2,
-    min_requests: qualityWindowSize, min_input_tokens: 40000, trigger_samples: 2, recovery_samples: 2, confirmation_seconds: 180, recovery_seconds: 300,
+    min_requests: qualityWindowSize, min_input_tokens: 40000, trigger_samples: 2, recovery_samples: 1, recovery_seconds: 0,
     cooldown_seconds: 300, action: 'pause', priority_penalty: 10 });
 
   let accounts = [];
@@ -72,7 +82,11 @@
     timeout_seconds: 15, upstream_rates_enabled: true, automation_enabled: false, executor_hostname: '',
     account_settings: [], group_priorities: { ...groupPriorityDefaults },
     group_rules: Object.fromEntries(groups.map((group) => [group.id, defaultRule(group.id)])), platform_group_priorities: {},
-    platform_group_rules: {}, rule: defaultRule('general') };
+    platform_group_rules: {}, rule: { ...defaultRule('general'), quality_grades: defaultQualityGrades } };
+  const savedQualityGrades = () => savedConfig?.rule.quality_grades || defaultQualityGrades;
+  const cachePercent = (ratio) => Number((ratio * 100).toPrecision(15));
+  const msToSeconds = (value) => Number.isFinite(Number(value)) ? Number((Number(value) / 1000).toFixed(3)) : 0;
+  const secondsToMs = (value) => Math.round(Number(value) * 1000);
   const setText = (id, value) => { const element = $(id); if (element) element.textContent = value; };
   const sectionNav = document.querySelector('.section-nav');
   const sectionNavLinks = [...document.querySelectorAll('.section-nav a')];
@@ -86,7 +100,11 @@
   const groupPriority = (id, platform = activePlatform) => id === 'temporary' ? 99 : platformGroupPriorities[platform]?.[id] ?? baseGroupPriorities[id];
   const currentRule = (group, platform = activePlatform) => {
     const rule = { ...groupRules[group], ...platformGroupRules[platform]?.[group] };
-    return { ...rule, min_input_tokens: rule.min_input_tokens || 40000, first_token_periods: rule.first_token_periods || 5, confirmation_seconds: rule.confirmation_seconds || 180, recovery_seconds: rule.recovery_seconds || 300 };
+    return { ...rule, min_input_tokens: rule.min_input_tokens || 40000,
+      quality_window_seconds: rule.quality_window_seconds || 1800,
+      instant_eviction_samples: rule.instant_eviction_samples || 5, instant_eviction_ttft_ms: rule.instant_eviction_ttft_ms || 60000,
+      instant_eviction_cache_ratio: Number.isFinite(rule.instant_eviction_cache_ratio) ? rule.instant_eviction_cache_ratio : .5,
+      instant_eviction_hits: rule.instant_eviction_hits || 3, recovery_seconds: 0 };
   };
   const stateLabels = { paused: '异常停用', deprioritized: '异常停用', temporary: '临时组不调用', temporary_retry: '恢复退避中', recovery_wait: '重试到期 · 等待前序组', sampling: '等待采样',
     needs_rate: '待设置倍率', group_wait: '等待前序组', exclusive_wait: '独占等待', unavailable: '不可调用',
@@ -123,32 +141,25 @@
       card.className = 'rule-section group-rule-card';
       card.dataset.ruleGroup = group.id;
       card.style.setProperty('--group-color', group.color);
-      card.innerHTML = `<div class="rule-section-head"><div><h3>${String(index + 1).padStart(2, '0')} ${group.name}组</h3><p>${group.alwaysOn ? '独立调用 · 不执行质量规则' : '独立优先级、异常确认与恢复'}</p></div><label class="group-priority"><span>组内优先级</span><input data-field="priority" type="number" min="0" max="10000" step="1" aria-label="${group.name}组优先级"></label></div>
-        <div class="setting-row setting-row-input"><div><strong>最小输入上下文</strong><span>输入、缓存创建与缓存读取 Token 合计达到此值才采样；40K = 40000 Token。</span></div><div class="unit-input"><input data-field="min-input-tokens" type="number" min="1" max="1000000000" step="1" aria-label="${group.name}组最小采样输入上下文"><span>Token</span></div></div>
+      card.innerHTML = `<div class="rule-section-head"><div><h3>${String(index + 1).padStart(2, '0')} ${group.name}</h3><p>${group.alwaysOn ? '独立调用 · 不执行质量规则' : '独立优先级、异常确认与恢复'}</p></div><label class="group-priority"><span>组内优先级</span><input data-field="priority" type="number" min="0" max="10000" step="1" aria-label="${group.name}优先级"></label></div>
+        <div class="setting-row setting-row-input"><div><strong>最小输入上下文</strong><span>输入、缓存创建与缓存读取 Token 合计达到此值才采样；40K = 40000 Token。</span></div><div class="unit-input"><input data-field="min-input-tokens" type="number" min="1" max="1000000000" step="1" aria-label="${group.name}最小采样输入上下文"><span>Token</span></div></div>
+        <div class="setting-row setting-row-input"><div><strong>采样窗口最长时长</strong><span>未满 20 次有效调用就超过此时长时，丢弃当前尾窗并重新累计。</span></div><div class="unit-input"><input data-field="window-seconds" type="number" min="60" max="86400" step="1" aria-label="${group.name}采样窗口最长时长（秒）"><span>秒</span></div></div>
         ${group.alwaysOn ? '' : `
-        <div class="condition-row"><label class="check-line"><input data-field="rate-enabled" type="checkbox" aria-label="${group.name}组启用倍率上限条件"><span>有效倍率超过上限</span></label><div class="unit-input"><input data-field="rate-maximum" type="number" min="0.01" max="1000000" step="0.01" aria-label="${group.name}组有效倍率上限"><span>×</span></div></div>
-        <div class="condition-row"><label class="check-line"><input data-field="cache-enabled" type="checkbox" aria-label="${group.name}组启用缓存条件"><span>缓存比例低于下限</span></label><div class="unit-input"><input data-field="cache-minimum" type="number" min="0.1" max="100" step="0.1" aria-label="${group.name}组缓存下限"><span>%</span></div></div>
-        <div class="condition-row"><label class="check-line"><input data-field="ttft-enabled" type="checkbox" aria-label="${group.name}组启用首字时间条件"><span>平均首字时间超过上限</span></label><div class="unit-input"><input data-field="ttft-maximum" type="number" min="1" max="3600000" step="1" aria-label="${group.name}组首字时间上限"><span>ms</span></div></div>
-        <div class="setting-row setting-row-input"><div><strong>平均首字时间周期</strong><span>独立累计完整质量窗口，默认 5 个周期后才判断首字时间。</span></div><div class="unit-input"><input data-field="ttft-periods" type="number" min="1" max="20" step="1" aria-label="${group.name}组平均首字时间周期"><span>个</span></div></div>
-        <div class="setting-row setting-row-input"><div><strong>连续异常窗口</strong><span>账号窗口总体指标至少连续异常 2 次才停用。</span></div><div class="unit-input"><input data-field="trigger-samples" type="number" min="2" max="100" step="1" aria-label="${group.name}组连续异常窗口数"><span>个</span></div></div>
-        <div class="setting-row setting-row-input"><div><strong>异常确认时长</strong><span>启动监控后先等待此时长；确认质量异常时，异常窗口的时间跨度也须达到此时长。</span></div><div class="unit-input"><input data-field="confirmation-seconds" type="number" min="60" max="86400" step="1" aria-label="${group.name}组异常确认时长"><span>秒</span></div></div>
-        <div class="setting-row setting-row-input"><div><strong>恢复确认窗口</strong><span>试运行须通过至少 2 个连续健康账号窗口。</span></div><div class="unit-input"><input data-field="recovery-samples" type="number" min="2" max="100" step="1" aria-label="${group.name}组恢复确认窗口数"><span>个</span></div></div>
-        <div class="setting-row setting-row-input"><div><strong>恢复确认时长</strong><span>达到健康窗口数和最短试运行时长后才确认恢复。</span></div><div class="unit-input"><input data-field="recovery-seconds" type="number" min="60" max="86400" step="1" aria-label="${group.name}组恢复确认时长"><span>秒</span></div></div>`}
-        <div class="setting-row setting-row-input"><div><strong>失败重试基准</strong><span>默认 300 秒；连续失败后间隔每次加倍，最长 24 小时。</span></div><div class="unit-input"><input data-field="retry-seconds" type="number" min="30" max="86400" step="1" aria-label="${group.name}组失败重试基准（秒）"><span>秒</span></div></div>
-        ${group.special ? '<div class="condition-row"><label class="check-line"><input data-field="elite-enabled" type="checkbox" aria-label="优秀组启用独占策略"><span>倍率低于下限时独占调用</span></label><div class="unit-input"><input data-field="elite-minimum" type="number" min="0.01" max="1000000" step="0.01" aria-label="优秀组独占倍率下限"><span>×</span></div></div>' +
-          '<div class="setting-row setting-row-input"><div><strong>独占缓存下限</strong><span>最近 20 次有效调用的平均缓存比例低于此值时退出独占。</span></div><div class="unit-input"><input data-field="elite-cache-minimum" type="number" min="0.1" max="100" step="0.1" aria-label="优秀组独占缓存下限"><span>%</span></div></div>' +
-          '<div class="setting-row setting-row-input"><div><strong>独占平均首字时间上限</strong><span>按配置周期计算的平均首字时间超过此值时退出独占。</span></div><div class="unit-input"><input data-field="elite-ttft-maximum" type="number" min="1" max="3600000" step="1" aria-label="优秀组独占首字时间上限"><span>ms</span></div></div>' +
+        <div class="condition-row"><label class="check-line"><input data-field="rate-enabled" type="checkbox" aria-label="${group.name}启用倍率上限条件"><span>有效倍率超过上限</span></label><div class="unit-input"><input data-field="rate-maximum" type="number" min="0.01" max="1000000" step="0.01" aria-label="${group.name}有效倍率上限"><span>×</span></div></div>
+        <div class="setting-row setting-row-input"><div><strong>连续异常窗口</strong><span>账号窗口总体指标至少连续异常 2 次才停用。</span></div><div class="unit-input"><input data-field="trigger-samples" type="number" min="2" max="100" step="1" aria-label="${group.name}连续异常窗口数"><span>个</span></div></div>
+        <p class="rule-footnote">恢复试运行需通过一个达到“一般”或以上的完整账号窗口。</p>`}
+        <div class="setting-row setting-row-input"><div><strong>失败重试基准</strong><span>默认 300 秒；连续失败后间隔每次加倍，最长 24 小时。</span></div><div class="unit-input"><input data-field="retry-seconds" type="number" min="30" max="86400" step="1" aria-label="${group.name}失败重试基准（秒）"><span>秒</span></div></div>
+        ${group.special ? '<div class="condition-row"><label class="check-line"><input data-field="elite-enabled" type="checkbox" aria-label="优先组启用独占策略"><span>倍率低于下限时独占调用</span></label><div class="unit-input"><input data-field="elite-minimum" type="number" min="0.01" max="1000000" step="0.01" aria-label="优先组独占倍率下限"><span>×</span></div></div>' +
+          '<div class="setting-row setting-row-input"><div><strong>独占缓存下限</strong><span>最近 20 次有效调用的平均缓存比例低于此值时退出独占。</span></div><div class="unit-input"><input data-field="elite-cache-minimum" type="number" min="0.1" max="100" step="0.1" aria-label="优先组独占缓存下限"><span>%</span></div></div>' +
+          '<div class="setting-row setting-row-input"><div><strong>独占首字时间上限</strong><span>保留兼容配置；质量窗口本身按请求级分档判断。</span></div><div class="unit-input"><input data-field="elite-ttft-maximum" type="number" min="0.001" max="3600" step="0.001" aria-label="优先组独占首字时间上限（秒）"><span>秒</span></div></div>' +
           '<p class="rule-footnote">独占仅保留倍率最低的合格账号。达到判断所需样本后，触发任一质量条件即按本组普通规则继续调用。</p>' : ''}
-        ${group.alwaysOn ? '<p class="rule-footnote">常开组和当前普通调用组可同时开启，不因质量指标停用。立即尝试清除宿主限流、过载或临时不可调度标记；持续或反复失败则退避。宿主账号错误需人工处理，不会自动清除。</p>' : ''}`;
+        ${group.alwaysOn ? '<p class="rule-footnote">常用组和当前普通调用组可同时开启，不因质量指标停用。立即尝试清除宿主限流、过载或临时不可调度标记；持续或反复失败则退避。宿主账号错误需人工处理，不会自动清除。</p>' : ''}`;
       const ruleDefaults = defaultRule(group.id);
-      const fieldDefaults = { priority: group.priority, 'retry-seconds': ruleDefaults.cooldown_seconds, 'min-input-tokens': ruleDefaults.min_input_tokens, 'ttft-periods': ruleDefaults.first_token_periods,
+      const fieldDefaults = { priority: group.priority, 'retry-seconds': ruleDefaults.cooldown_seconds, 'min-input-tokens': ruleDefaults.min_input_tokens, 'window-seconds': ruleDefaults.quality_window_seconds,
         'rate-enabled': true, 'rate-maximum': ruleDefaults.max_rate_multiplier,
-        'cache-enabled': true, 'cache-minimum': ruleDefaults.min_cache_ratio * 100,
-        'ttft-enabled': true, 'ttft-maximum': ruleDefaults.max_average_first_token_ms,
-        'trigger-samples': ruleDefaults.trigger_samples, 'recovery-samples': ruleDefaults.recovery_samples,
-        'confirmation-seconds': ruleDefaults.confirmation_seconds, 'recovery-seconds': ruleDefaults.recovery_seconds,
+        'trigger-samples': ruleDefaults.trigger_samples,
         'elite-enabled': ruleDefaults.exclusive_rate_below > 0, 'elite-minimum': ruleDefaults.exclusive_rate_below,
-        'elite-cache-minimum': ruleDefaults.exclusive_min_cache_ratio * 100, 'elite-ttft-maximum': ruleDefaults.exclusive_max_average_first_token_ms };
+        'elite-cache-minimum': ruleDefaults.exclusive_min_cache_ratio * 100, 'elite-ttft-maximum': msToSeconds(ruleDefaults.exclusive_max_average_first_token_ms) };
       const set = (name, value) => {
         const field = card.querySelector(`[data-field="${name}"]`);
         field.dataset.defaultValue = fieldDefaults[name];
@@ -159,32 +170,64 @@
       set('priority', groupPriority(group.id));
       set('retry-seconds', rule.cooldown_seconds);
       set('min-input-tokens', rule.min_input_tokens);
+      set('window-seconds', rule.quality_window_seconds);
       if (group.alwaysOn) return card;
-      set('ttft-periods', rule.first_token_periods);
       set('rate-enabled', rule.max_rate_multiplier > 0);
       set('rate-maximum', rule.max_rate_multiplier || .2);
-      set('cache-enabled', rule.min_cache_ratio > 0);
-      set('cache-minimum', rule.min_cache_ratio > 0 ? Number((rule.min_cache_ratio * 100).toFixed(1)) : 80);
-      set('ttft-enabled', rule.max_average_first_token_ms > 0);
-      set('ttft-maximum', rule.max_average_first_token_ms || 10000);
       set('trigger-samples', confirmWindows(rule.trigger_samples));
-      set('recovery-samples', confirmWindows(rule.recovery_samples));
-      set('confirmation-seconds', rule.confirmation_seconds);
-      set('recovery-seconds', rule.recovery_seconds);
       if (group.special) {
         set('elite-enabled', rule.exclusive_rate_below > 0);
         set('elite-minimum', rule.exclusive_rate_below || 0.05);
         set('elite-cache-minimum', Number(((rule.exclusive_min_cache_ratio || .8) * 100).toFixed(1)));
-        set('elite-ttft-maximum', rule.exclusive_max_average_first_token_ms || 10000);
+        set('elite-ttft-maximum', msToSeconds(rule.exclusive_max_average_first_token_ms || 10000));
       }
       return card;
     }));
     updateRuleInputs();
   }
+  function initializeQualityGradeFields() {
+    $('quality-grade-fields').innerHTML = rankedGrades.map((key) => {
+      const label = qualityGradeLabels[key];
+      return `<div class="setting-row quality-grade-rule-row"><strong>${label}</strong>
+        <label><span>缓存下限</span><span class="unit-input"><input id="quality-${key}-cache" type="number" min="0" max="100" step="any" aria-label="${label}缓存下限（百分比）" data-default-value="${cachePercent(defaultQualityGrades[key].min_cache_ratio)}"><span>%</span></span></label>
+        <label><span>首字上限</span><span class="unit-input"><input id="quality-${key}-ttft" type="number" min="0.001" max="3600" step="0.001" aria-label="${label}首字上限（秒）" data-default-value="${msToSeconds(defaultQualityGrades[key].max_first_token_ms)}"><span>秒</span></span></label></div>`;
+    }).join('');
+    setQualityGradeFields(defaultQualityGrades);
+  }
+  function setQualityGradeFields(grades) {
+    for (const key of rankedGrades) {
+      setField(`quality-${key}-cache`, cachePercent(grades[key].min_cache_ratio));
+      setField(`quality-${key}-ttft`, msToSeconds(grades[key].max_first_token_ms));
+    }
+  }
+  function readQualityGradeFields() {
+    const grades = Object.fromEntries(rankedGrades.map((key) => {
+      const cache = $(`quality-${key}-cache`);
+      const ttft = $(`quality-${key}-ttft`);
+      const invalid = [cache, ttft].find((input) => !input.value.trim() || !input.checkValidity());
+      if (invalid) { invalid.focus(); throw new Error('质量等级缓存下限须为 0–100%，首字上限须为 0.001–3600 秒，最多 3 位小数。'); }
+      return [key, { min_cache_ratio: cache.valueAsNumber / 100, max_first_token_ms: secondsToMs(ttft.valueAsNumber) }];
+    }));
+    if (rankedGrades.slice(1).some((key, i) => {
+      const higher = grades[rankedGrades[i]];
+      return grades[key].min_cache_ratio > higher.min_cache_ratio || grades[key].max_first_token_ms < higher.max_first_token_ms;
+    })) throw new Error('质量等级从优秀、良好到一般，缓存下限不得递增，首字上限不得递减。');
+    return grades;
+  }
+  function renderQualityGradeLegend() {
+    const grades = savedQualityGrades();
+    const thresholds = rankedGrades.map((key) =>
+      `${qualityGradeLabels[key]}：缓存 ≥${cachePercent(grades[key].min_cache_ratio)}% 且首字 ≤${grades[key].max_first_token_ms / 1000} 秒`);
+    setText('quality-grade-legend', `${thresholds.join('；')}；每窗口至少 16/20 请求达标，取最高等级；其余为异常，首字缺失为待评估。`);
+  }
   function updateRuleInputs() {
+    const instantEnabled = $('instant-eviction-enabled').checked;
+    for (const id of ['instant-eviction-samples', 'instant-eviction-hits', 'instant-eviction-cache', 'instant-eviction-ttft']) {
+      $(id).disabled = !configLoaded || busy || !runtimeReady || automationEnabled || !instantEnabled;
+    }
     for (const card of document.querySelectorAll('[data-rule-group]')) {
       const field = (name) => card.querySelector(`[data-field="${name}"]`);
-      for (const [enabled, input] of [['rate-enabled', 'rate-maximum'], ['cache-enabled', 'cache-minimum'], ['ttft-enabled', 'ttft-maximum'], ['ttft-enabled', 'ttft-periods'], ['elite-enabled', 'elite-minimum'], ['elite-enabled', 'elite-cache-minimum'], ['elite-enabled', 'elite-ttft-maximum']]) {
+      for (const [enabled, input] of [['rate-enabled', 'rate-maximum'], ['elite-enabled', 'elite-minimum'], ['elite-enabled', 'elite-cache-minimum'], ['elite-enabled', 'elite-ttft-maximum']]) {
         if (field(input)) field(input).disabled = !configLoaded || busy || !runtimeReady || automationEnabled || !field(enabled).checked;
       }
       for (const input of card.querySelectorAll('[data-field]')) {
@@ -194,36 +237,45 @@
         if (input.type === 'checkbox') input.closest('.check-line').classList.toggle('rule-customized', customized);
       }
     }
+    for (const input of document.querySelectorAll('#quality-grade-fields input')) {
+      input.classList.toggle('rule-customized', !input.value.trim() || input.valueAsNumber !== Number(input.dataset.defaultValue));
+    }
   }
   function captureRuleEditor() {
     const rules = { ...platformGroupRules[activePlatform] };
     const priorities = { ...platformGroupPriorities[activePlatform], temporary: 99 };
+    const instantEnabled = $('instant-eviction-enabled').checked;
+    const instantSamples = Number($('instant-eviction-samples').value);
+    const instantHits = Number($('instant-eviction-hits').value);
+    const instantCache = Number($('instant-eviction-cache').value) / 100;
+    const instantTTFT = secondsToMs(Number($('instant-eviction-ttft').value));
+    if (!instantSamples || instantSamples < 1 || instantSamples > qualityWindowSize ||
+      !instantHits || instantHits < 1 || instantHits > instantSamples ||
+      !Number.isFinite(instantCache) || instantCache < 0 || instantCache > 1 ||
+      !instantTTFT || instantTTFT < 1000 || instantTTFT > 3600000) {
+      throw new Error('请填写有效的实时切除小窗口、命中数、缓存和首字时间门限。');
+    }
     for (const card of document.querySelectorAll('[data-rule-group]')) {
       const group = card.dataset.ruleGroup;
       const field = (name) => card.querySelector(`[data-field="${name}"]`);
-      const fields = ['priority', 'retry-seconds', 'min-input-tokens'];
-      if (group !== 'always_on') fields.push('trigger-samples', 'recovery-samples', 'confirmation-seconds', 'recovery-seconds');
-      if (group !== 'always_on') fields.push('ttft-periods');
+      const fields = ['priority', 'retry-seconds', 'min-input-tokens', 'window-seconds'];
+      if (group !== 'always_on') fields.push('trigger-samples');
       if (field('rate-enabled')?.checked) fields.push('rate-maximum');
-      if (field('cache-enabled')?.checked) fields.push('cache-minimum');
-      if (field('ttft-enabled')?.checked) fields.push('ttft-maximum');
       if (group === 'excellent' && field('elite-enabled').checked) fields.push('elite-minimum', 'elite-cache-minimum', 'elite-ttft-maximum');
       const invalid = fields.map(field).find((input) => !input.value.trim() || !input.checkValidity());
-      if (invalid) { invalid.reportValidity(); throw new Error(`请填写有效的${groupFor(group).name}组异常条件。`); }
+      if (invalid) { invalid.reportValidity(); throw new Error(`请填写有效的${groupFor(group).name}异常条件。`); }
       priorities[group] = Number(field('priority').value);
-      rules[group] = { ...currentRule(group), cooldown_seconds: Number(field('retry-seconds').value), min_input_tokens: Number(field('min-input-tokens').value) };
+      rules[group] = { ...currentRule(group), cooldown_seconds: Number(field('retry-seconds').value), min_input_tokens: Number(field('min-input-tokens').value), quality_window_seconds: Number(field('window-seconds').value),
+        instant_eviction_enabled: instantEnabled, instant_eviction_samples: instantSamples, instant_eviction_ttft_ms: instantTTFT,
+        instant_eviction_cache_ratio: instantCache, instant_eviction_hits: instantHits };
       if (group === 'always_on') continue;
-      rules[group].first_token_periods = Number(field('ttft-periods').value);
       Object.assign(rules[group], { max_rate_multiplier: field('rate-enabled').checked ? Number(field('rate-maximum').value) : 0, action: 'pause',
-        min_cache_ratio: field('cache-enabled').checked ? Number(field('cache-minimum').value) / 100 : 0,
-        max_average_first_token_ms: field('ttft-enabled').checked ? Number(field('ttft-maximum').value) : 0,
         min_requests: qualityWindowSize, trigger_samples: Number(field('trigger-samples').value),
-        recovery_samples: Number(field('recovery-samples').value), confirmation_seconds: Number(field('confirmation-seconds').value),
-        recovery_seconds: Number(field('recovery-seconds').value) });
+        recovery_samples: 1, recovery_seconds: 0 });
       if (group === 'excellent') {
         rules[group].exclusive_rate_below = field('elite-enabled').checked ? Number(field('elite-minimum').value) : 0;
         rules[group].exclusive_min_cache_ratio = Number(field('elite-cache-minimum').value) / 100;
-        rules[group].exclusive_max_average_first_token_ms = Number(field('elite-ttft-maximum').value);
+        rules[group].exclusive_max_average_first_token_ms = secondsToMs(Number(field('elite-ttft-maximum').value));
       }
     }
     platformGroupRules[activePlatform] = rules;
@@ -284,6 +336,13 @@
   }
   const effectiveRate = (account) => adoptedRate(account).value;
 
+  function fallbackStatusText(account) {
+    if (!account?.fallback) return '';
+    const state = account.fallbackState || '待命';
+    const attempt = account.fallbackAttempt ? ` ${account.fallbackAttempt}/2` : '';
+    return `托底${state}${attempt}`;
+  }
+
   function makeIdentity(account, draggable = false) {
     const identity = document.createElement('div');
     identity.className = 'account-identity';
@@ -301,8 +360,19 @@
     const name = document.createElement('strong');
     name.textContent = account.name;
     const id = document.createElement('small');
-    id.textContent = `ID ${account.id} · ${platformNames[account.platform] || account.platform} · ${account.type && account.type !== 'apikey' ? '不支持的账号' : 'API Key'}`;
+    const fallback = fallbackStatusText(account);
+    id.textContent = `ID ${account.id} · ${platformNames[account.platform] || account.platform} · ${account.type && account.type !== 'apikey' ? '不支持的账号' : 'API Key'}${fallback ? ` · ${fallback}` : ''}`;
     labels.append(name, id);
+    if (account.baseUrl) {
+      const address = document.createElement('a');
+      address.className = 'account-base-url';
+      address.href = account.baseUrl;
+      address.target = '_blank';
+      address.rel = 'noopener noreferrer';
+      address.title = account.baseUrl;
+      address.textContent = account.baseUrl;
+      labels.append(address);
+    }
     identity.append(avatar, labels);
     return identity;
   }
@@ -354,7 +424,7 @@
       card.append(header);
       if (normal.length) {
         const table = $('monitor-table-template').content.cloneNode(true);
-        table.querySelector('table').setAttribute('aria-label', `${group.name}组账号监控`);
+        table.querySelector('table').setAttribute('aria-label', `${group.name}账号监控`);
         table.querySelector('tbody').append(...normal.map((account) => renderMonitorRow(account, collecting)));
         card.append(table);
       } else {
@@ -379,7 +449,26 @@
     name.textContent = account.name;
     const meta = document.createElement('small');
     meta.textContent = `ID ${account.id}`;
+    const fallback = fallbackStatusText(account);
+    if (fallback) meta.append(' · ', fallback);
+    const quality = accountQualityGrade(account, collecting);
+    const grade = document.createElement('span');
+    grade.className = `quality-grade ${quality.key}`;
+    grade.textContent = quality.label;
+    grade.title = quality.reason;
+    grade.setAttribute('aria-label', `账号质量：${quality.label}，${quality.reason}`);
+    meta.append(' · ', grade);
     identity.append(name, meta);
+    if (account.baseUrl) {
+      const address = document.createElement('a');
+      address.className = 'account-base-url';
+      address.href = account.baseUrl;
+      address.target = '_blank';
+      address.rel = 'noopener noreferrer';
+      address.title = account.baseUrl;
+      address.textContent = account.baseUrl;
+      identity.append(address);
+    }
     identityCell.append(identity);
 
     const rateCell = document.createElement('td');
@@ -460,6 +549,56 @@
     return sampling ? [{ ...sampling, isCurrent: true }] : [];
   }
 
+  function windowQualityGrade(window) {
+    const key = window?.quality_grade || window?.result;
+    if (key === 'unknown' || key === 'pending') return 'pending';
+    return Object.hasOwn(qualityGradeLabels, key) ? key : null;
+  }
+
+  function windowQualityReason(window, key) {
+    if (window?.reason) return window.reason;
+    if (key === 'pending') return '等待完整窗口的首字样本。';
+    const qualified = Number.isInteger(window?.qualified_requests) ? window.qualified_requests : null;
+    const abnormal = Number.isInteger(window?.abnormal_requests) ? window.abnormal_requests : null;
+    return qualified !== null ? `${qualified}/${qualityWindowSize} 达标 · 异常 ${abnormal ?? 0}` : '已完成质量窗口';
+  }
+
+  function accountQualityGrade(account, collecting) {
+    if (!collecting) return { key: 'pending', label: '未采集', reason: '开启监控并完成采样后评估账号质量。' };
+    const runtimeGrade = Object.hasOwn(qualityGradeLabels, account.qualityGrade) ? account.qualityGrade : null;
+    const previousWindow = monitorWindowHistory(account)[0];
+    if (runtimeGrade) {
+      const counts = account.qualityCounts;
+      const cache = Number.isFinite(account.qualityGradeCacheRatio) ? ` · 缓存 ${(account.qualityGradeCacheRatio * 100).toFixed(1)}%` : '';
+      const detail = counts && Number.isInteger(counts.qualified)
+        ? `${counts.qualified}/${qualityWindowSize} 达标 · 异常 ${counts.abnormal || 0}${cache}` : '最近已完成质量窗口';
+      return { key: runtimeGrade, label: qualityGradeLabels[runtimeGrade] || '待评估', reason: runtimeGrade === 'pending' ? '等待完整窗口的首字样本。' : detail };
+    }
+    const previousKey = windowQualityGrade(previousWindow);
+    if (previousKey) {
+      return { key: previousKey, label: qualityGradeLabels[previousKey], reason: windowQualityReason(previousWindow, previousKey) };
+    }
+    const live = account.diagnostics?.sampling;
+    if (!runtimeGrade && live && live.window_known !== false &&
+      (Number(live.requests) < qualityWindowSize || Number(live.first_token_samples) < qualityWindowSize)) {
+      return { key: 'pending', label: '待评估', reason: `当前窗口未完成 ${Number(live.requests) || 0}/${qualityWindowSize} 次有效调用。` };
+    }
+    const window = previousWindow;
+    const cache = window?.cache_ratio;
+    const ttft = window?.average_first_token_ms;
+    const hasMetrics = Number.isFinite(cache) && cache >= 0 && cache <= 1 &&
+      Number.isFinite(ttft) && ttft >= 0;
+    if (runtimeGrade === 'pending' || !runtimeGrade && !hasMetrics) {
+      return { key: 'pending', label: '待评估',
+        reason: '等待一个完整窗口的缓存和首字指标。采样不足不判为异常。' };
+    }
+    const grades = savedQualityGrades();
+    const key = runtimeGrade || rankedGrades.find((grade) =>
+      cache >= grades[grade].min_cache_ratio && ttft <= grades[grade].max_first_token_ms) || 'abnormal';
+    const reason = hasMetrics ? `最近完整窗口缓存 ${(cache * 100).toFixed(1)}% · 平均首字 ${(ttft / 1000).toFixed(1)} 秒` : '宿主报告的质量等级';
+    return { key, label: qualityGradeLabels[key], reason };
+  }
+
   function makeSamplingExclusions(window) {
     const excluded = document.createElement('small');
     excluded.className = 'monitor-filter-count';
@@ -506,9 +645,8 @@
     value.textContent = !collecting ? '未采集' : Number.isFinite(ratio) && sampleCount > 0 ? `${ratio.toFixed(1)}%` : '—';
     cache.append(value);
     if (collecting && Number.isFinite(ratio) && sampleCount > 0) {
-      const rule = currentRule(account.group, account.platform);
       const meter = document.createElement('span');
-      meter.className = `meter${account.group !== 'always_on' && ratio < rule.min_cache_ratio * 100 ? ' low' : ''}`;
+      meter.className = 'meter';
       const fill = document.createElement('span');
       fill.style.width = `${Math.max(0, Math.min(100, ratio))}%`;
       meter.append(fill);
@@ -540,18 +678,25 @@
     row.dataset.historyAccountId = account.id;
     row.dataset.period = String(position);
     row.append(document.createElement('td'), document.createElement('td'), document.createElement('td'),
-      makeMonitorPeriodCell(position), makeMonitorPeriodCacheCell(account, collecting, window),
+      makeMonitorPeriodCell(position, window), makeMonitorPeriodCacheCell(account, collecting, window),
       makeMonitorWindowTTFTCell(account, collecting, window), document.createElement('td'));
     return row;
   }
 
-  function makeMonitorPeriodCell(position) {
+  function makeMonitorPeriodCell(position, window) {
     const periodCell = document.createElement('td');
     periodCell.className = 'monitor-period-cell';
     const label = document.createElement('strong');
     label.className = 'monitor-window-label';
     label.textContent = `周期 ${position}`;
     periodCell.append(label);
+    const gradeKey = windowQualityGrade(window) || 'pending';
+    const grade = document.createElement('span');
+    grade.className = `quality-grade ${gradeKey}`;
+    grade.textContent = qualityGradeLabels[gradeKey] || '待评估';
+    grade.title = windowQualityReason(window, gradeKey);
+    grade.setAttribute('aria-label', `周期 ${position} 健康状态：${grade.textContent}`);
+    periodCell.append(grade);
     if (position === 1) {
       const toggle = document.createElement('button');
       toggle.type = 'button';
@@ -564,7 +709,6 @@
   }
 
   function makeMonitorPeriodCacheCell(account, collecting, window, position) {
-    const rule = currentRule(account.group, account.platform);
     const cacheCell = document.createElement('td');
     cacheCell.className = 'monitor-window-cache';
     const cache = document.createElement('div');
@@ -575,7 +719,7 @@
     cache.append(cacheValue);
     if (collecting && Number.isFinite(ratio)) {
       const meter = document.createElement('span');
-      meter.className = `meter${account.group !== 'always_on' && ratio < rule.min_cache_ratio * 100 ? ' low' : ''}`;
+      meter.className = `meter${ratio < cachePercent(savedQualityGrades().fair.min_cache_ratio) ? ' low' : ''}`;
       const fill = document.createElement('span');
       fill.style.width = `${Math.max(0, Math.min(100, ratio))}%`;
       meter.append(fill);
@@ -805,13 +949,24 @@
     $('runtime-detail-title').textContent = `${account.name} · 运行详情`;
     $('runtime-detail-name').textContent = account.name;
     $('runtime-detail-meta').textContent = `ID ${account.id} · ${platformNames[account.platform] || account.platform} · API Key`;
+    const baseURL = $('runtime-detail-base-url');
+    if (account.baseUrl) {
+      baseURL.href = account.baseUrl;
+      baseURL.textContent = account.baseUrl;
+      baseURL.title = account.baseUrl;
+    } else {
+      baseURL.removeAttribute('href');
+      baseURL.textContent = '未提供';
+      baseURL.removeAttribute('title');
+    }
     $('runtime-detail-avatar').textContent = account.letter || account.name.slice(0, 1).toUpperCase();
     status.textContent = state.label;
     status.className = `runtime-detail-status ${state.key}`;
     renderAccountEvents(account);
     const group = groupFor(account.group);
     const configuredPriority = groupPriority(account.group, account.platform);
-    $('runtime-detail-group').textContent = `${group.name}组${group.alwaysOn ? ' · 独立并行' : ''}`;
+    const fallback = fallbackStatusText(account);
+    $('runtime-detail-group').textContent = `${group.name}${group.alwaysOn ? ' · 独立并行' : ''}${fallback ? ` · ${fallback}` : ''}`;
     $('runtime-detail-host').textContent = !automationEnabled ? '未启用管理，调度由宿主控制'
       : resetSessionPending || !account.resolved ? '等待同步宿主状态'
         : account.availability || (account.state === 'account_error' ? '宿主账号状态为 error'
@@ -821,18 +976,20 @@
     $('runtime-detail-priority').textContent = `当前 ${!resetSessionPending && account.resolved && Number.isFinite(account.priority) ? account.priority : '待同步'} · 配置 ${configuredPriority}`;
     const collecting = automationEnabled && samplingActive;
     const rule = currentRule(account.group, account.platform);
+    const grade = accountQualityGrade(account, collecting);
+    const quality = $('runtime-detail-quality-grade');
+    quality.textContent = grade.label;
+    quality.className = `quality-grade ${grade.key}`;
+    setText('runtime-detail-quality-basis', grade.reason);
     const cache = Number.isFinite(account.cache) ? `${account.cache.toFixed(1)}%` : '—';
     $('runtime-detail-cache').textContent = !collecting ? '未采集' : `${cache} · ${account.calls || 0} 次`;
     const ttftLimit = account.firstTokenLimitReached ? ' · 已达 5000 条扫描上限' : '';
-    const ttftPeriods = account.firstTokenPeriods || rule.first_token_periods || 5;
-    const ttftWindows = Number.isInteger(account.firstTokenWindows) ? account.firstTokenWindows : null;
-    const ttftPeriodProgress = ttftWindows === null ? '' : ` · 周期 ${ttftWindows} / ${ttftPeriods}`;
-    const ttftSamples = Number.isInteger(account.firstTokenPeriodSamples) ? account.firstTokenPeriodSamples : account.firstTokenSamples;
-    const ttftSampleProgress = `${ttftSamples || 0} / ${qualityWindowSize * (ttftWindows === null ? 1 : ttftPeriods)}`;
-    const decisionAverage = Number.isFinite(account.firstTokenPeriodAverageMs) ? account.firstTokenPeriodAverageMs : account.averageFirstTokenMs;
-    const ttftReady = Number.isFinite(decisionAverage) && (ttftWindows === null ? account.firstTokenSamples >= qualityWindowSize : ttftWindows >= ttftPeriods);
+    const ttftSamples = Number.isInteger(account.firstTokenSamples) ? account.firstTokenSamples : 0;
+    const ttftSampleProgress = `${ttftSamples} / ${qualityWindowSize}`;
+    const decisionAverage = account.averageFirstTokenMs;
+    const ttftReady = Number.isFinite(decisionAverage) && ttftSamples >= qualityWindowSize;
     $('runtime-detail-ttft').textContent = !collecting ? '未采集' : ttftReady
-      ? `${Math.round(decisionAverage)} ms${ttftWindows === null ? ` · 原始窗口值 · 判断均值${qualityAverageSize}` : ` · ${ttftSampleProgress} · 判断周期${ttftPeriods}`}${ttftLimit}` : `样本不足 · ${ttftSampleProgress}${ttftPeriodProgress}${ttftLimit}`;
+      ? `${Math.round(decisionAverage)} ms · 当前窗口均值 · ${ttftSampleProgress}${ttftLimit}` : `样本不足 · ${ttftSampleProgress}${ttftLimit}`;
     setText('runtime-detail-filter', collecting ? `≥${tokenMinimum(account.minimumInputTokens ?? rule.min_input_tokens)} Token` : '未采集');
     const reason = collecting ? account.reason || account.availability : '';
     $('runtime-detail-reason').textContent = reason || '当前状态没有异常说明。';
@@ -854,10 +1011,14 @@
     setText('runtime-detail-last-attempt', runtimeTime(runtime?.lastRecoveryAttemptAt));
     setText('runtime-detail-degradation', runtime && Number.isInteger(runtime.tier) ? `${runtime.tier} 级 · 仅影响重试间隔，不改组或优先级` : '—');
     setText('runtime-detail-recovery-start', runtimeTime(runtime?.recoveryStartedAt));
-    setText('runtime-detail-recovery-deadline', runtimeTime(runtime?.recoveryDeadline));
+    const instantWindow = runtime?.sampling || {};
+    const instantConfig = rule.instant_eviction_enabled
+      ? `${instantWindow.instant_window || rule.instant_eviction_samples} 次窗口 · 命中 ${instantWindow.instant_hits || rule.instant_eviction_hits} 次 · 缓存 <${Number(((instantWindow.instant_cache_ratio ?? rule.instant_eviction_cache_ratio) * 100).toFixed(1))}% · 首字 >${instantWindow.instant_ttft_ms || rule.instant_eviction_ttft_ms}ms`
+      : '未启用';
+    const instant = runtime ? `实时 ${instantConfig}${runtime.instantTrigger ? ` · 已触发：${runtime.instantTrigger}` : ''}` : '';
     setText('runtime-detail-quality-windows', !runtime ? '—' : checkQuality
-      ? `异常 ${count(runtime.badWindows)} / ${confirmWindows(rule.trigger_samples)}（至少 ${duration(rule.confirmation_seconds)}） · 健康 ${count(runtime.goodWindows)} / ${confirmWindows(rule.recovery_samples)}（至少试运行 ${duration(rule.recovery_seconds)}）`
-      : group.alwaysOn ? '常开组不执行质量规则' : '临时组不参与调用');
+      ? `异常 ${count(runtime.badWindows)} / ${confirmWindows(rule.trigger_samples)} · 恢复需 1 个完整非异常窗口 · ${instant}`
+      : group.alwaysOn ? '常用组不执行质量规则' : '临时组不参与调用');
     renderQualityWindows(account, collecting && group.callable !== false, rule, checkQuality);
     updateDetailRetry(account);
   }
@@ -879,7 +1040,7 @@
       const entry = makeRuntimeWindow(window, index);
       if (checkQuality) {
         const progress = document.createElement('p');
-        progress.textContent = `连续异常 ${count(window.bad_windows)}/${confirmWindows(rule.trigger_samples)} · 连续健康 ${count(window.good_windows)}/${confirmWindows(rule.recovery_samples)}`;
+        progress.textContent = `连续异常 ${count(window.bad_windows)}/${confirmWindows(rule.trigger_samples)} · 恢复需 1 个完整非异常窗口`;
         const evaluated = document.createElement('p');
         evaluated.textContent = `最近评估 ${runtimeTime(Date.parse(window.last_evaluated_at))}`;
         entry.append(progress, evaluated);
@@ -892,8 +1053,8 @@
     const entry = document.createElement('li');
     const heading = document.createElement('strong');
     const unknown = window.isCurrent && window.window_known === false;
-    const result = window.isCurrent ? unknown ? '未知' : '采样中' : ({ healthy: '健康', abnormal: '异常' })[window.result] || '未知';
-    heading.className = `monitor-window-label ${['healthy', 'abnormal'].includes(window.result) ? window.result : 'unknown'}`;
+    const result = window.isCurrent ? unknown ? '未知' : '采样中' : ({ healthy: '优秀', good: '良好', fair: '一般', abnormal: '异常' })[window.result] || '未知';
+    heading.className = `monitor-window-label ${['healthy', 'good', 'fair', 'abnormal'].includes(window.result) ? window.result : 'unknown'}`;
     heading.textContent = `${window.isCurrent ? '当前窗口' : `窗口 ${index + 1}`} · ${result}`;
     entry.append(heading);
     if (!window.isCurrent) {
@@ -921,6 +1082,16 @@
       note.textContent = '未完整扫描至封窗边界';
       entry.append(note);
     } else {
+      const grade = document.createElement('p');
+      grade.className = 'runtime-window-line runtime-window-grade';
+      const gradeKey = window.quality_grade || window.result || 'pending';
+      const qualified = Number.isInteger(window.qualified_requests) ? window.qualified_requests : null;
+      const abnormal = Number.isInteger(window.abnormal_requests) ? window.abnormal_requests : null;
+      const unknownSamples = Number.isInteger(window.unknown_requests) ? window.unknown_requests : null;
+      grade.textContent = gradeKey === 'pending' || gradeKey === 'unknown'
+        ? `待评估${unknownSamples ? ` · 首字缺失 ${unknownSamples}` : ''}`
+        : `${qualityGradeLabels[gradeKey] || gradeKey} · ${qualified ?? '—'}/${qualityWindowSize} 达标 · 异常 ${abnormal ?? '—'}`;
+      entry.append(grade);
       const metrics = document.createElement('p');
       metrics.className = 'runtime-window-line runtime-window-metrics';
       const ratio = Number.isFinite(window.cache_ratio) ? `${(window.cache_ratio * 100).toFixed(1)}%` : '—';
@@ -997,7 +1168,7 @@
     if (account.group === 'temporary') return `当前调度：${account.schedulable ? '开启' : '关闭'} · 临时组不参与自动调用`;
     if (account.state === 'recovery_wait') return '重试已到期，正在等待前序普通组；暂不开始试运行。';
     if (account.diagnostics?.trial) {
-      return `按原组配置优先级 ${groupPriority(account.group, account.platform)} 试运行；较低兜底组保持开启，确认健康后才退出兜底。`;
+      return `按原组配置优先级 ${groupPriority(account.group, account.platform)} 试运行；较低兜底组保持开启，确认恢复后才退出兜底。`;
     }
     if (account.state === 'temporary_retry') return '临时异常退避中；到期后自动重试。';
     if (account.state === 'paused') return '质量异常退避中；到期且前序组不可用时按原组优先级试运行。';
@@ -1062,7 +1233,7 @@
     expand.className = 'expand-button';
     expand.type = 'button';
     expand.dataset.expanded = 'true';
-    expand.setAttribute('aria-label', `折叠${group.name}组`);
+    expand.setAttribute('aria-label', `折叠${group.name}`);
     actions.append(expand);
     header.append(title, priority, availability, actions);
 
@@ -1073,7 +1244,7 @@
     expand.dataset.expanded = String(!content.hidden);
     expand.setAttribute('aria-controls', content.id);
     expand.setAttribute('aria-expanded', String(!content.hidden));
-    expand.setAttribute('aria-label', `${content.hidden ? '展开' : '折叠'}${group.name}组`);
+    expand.setAttribute('aria-label', `${content.hidden ? '展开' : '折叠'}${group.name}`);
     for (const account of manageable) content.append(renderAccountRow(account));
     if (manageable.length === 0) {
       const empty = document.createElement('p');
@@ -1087,7 +1258,7 @@
       else collapsedGroups.delete(group.id);
       expand.dataset.expanded = String(!content.hidden);
       expand.setAttribute('aria-expanded', String(!content.hidden));
-      expand.setAttribute('aria-label', `${content.hidden ? '展开' : '折叠'}${group.name}组`);
+      expand.setAttribute('aria-label', `${content.hidden ? '展开' : '折叠'}${group.name}`);
     });
     section.append(header, content);
     const summary = document.createElement('p');
@@ -1095,7 +1266,7 @@
     const rule = currentRule(group.id);
     summary.textContent = group.callable === false ? '不参与调用 · 自动管理时关闭调度 · 优先级 99'
       : group.alwaysOn ? `独立并行 · 重试基准 ${rule.cooldown_seconds} 秒 · 优先级 ${groupPriority(group.id)}`
-        : `缓存下限 ${rule.min_cache_ratio > 0 ? `${Number((rule.min_cache_ratio * 100).toFixed(1))}%` : '未启用'} · 首字上限 ${rule.max_average_first_token_ms > 0 ? `${rule.max_average_first_token_ms} ms` : '未启用'} · 连续 ${confirmWindows(rule.trigger_samples)} 个不重叠窗口 · 健康 ${confirmWindows(rule.recovery_samples)} 窗口恢复 · 重试基准 ${rule.cooldown_seconds} 秒${group.special && rule.exclusive_rate_below > 0 ? ` · 独占倍率 < ${rule.exclusive_rate_below}× · 独占缓存 ≥ ${Number(((rule.exclusive_min_cache_ratio || .8) * 100).toFixed(1))}% · 独占首字 ≤ ${rule.exclusive_max_average_first_token_ms || 10000} ms` : ''}`;
+        : `连续 ${confirmWindows(rule.trigger_samples)} 个完整异常窗口停用 · 1 个完整非异常窗口恢复 · 实时 ${rule.instant_eviction_enabled ? `${rule.instant_eviction_samples} 次窗口命中 ${rule.instant_eviction_hits} 次` : '未启用'} · 重试基准 ${rule.cooldown_seconds} 秒${group.special && rule.exclusive_rate_below > 0 ? ` · 独占倍率 < ${rule.exclusive_rate_below}× · 独占缓存 ≥ ${Number(((rule.exclusive_min_cache_ratio || .8) * 100).toFixed(1))}% · 独占首字 ≤ ${rule.exclusive_max_average_first_token_ms || 10000} ms` : ''}`;
     header.after(summary);
     section.addEventListener('dragover', (event) => {
       if (draggedAccountId && accounts.some((account) => account.id === draggedAccountId && account.group !== group.id)) {
@@ -1205,7 +1376,7 @@
       const item = document.createElement('span');
       item.className = group.alwaysOn ? 'route-item parallel' : 'route-item';
       item.style.color = group.color;
-      item.innerHTML = group.alwaysOn ? '常开 · 并行' : `<span class="route-rank">${rank}</span>${group.name}`;
+      item.innerHTML = group.alwaysOn ? `${group.name} · 并行` : `<span class="route-rank">${rank}</span>${group.name}`;
       return item;
     }));
   }
@@ -1256,6 +1427,7 @@
       : '上游不支持或尚未返回有效倍率时，使用默认 1.0×';
     $('edit-group').replaceChildren(...groups.map((group) => new Option(`${group.name} · 优先级 ${groupPriority(group.id)}`, group.id)));
     $('edit-group').value = account.group;
+    $('edit-fallback').checked = account.fallback === true;
     const mode = account.rateMode === 'fixed' ? 'fixed' : 'upstream';
     const upstreamChoice = document.querySelector('input[name="rate_mode"][value="upstream"]');
     upstreamChoice.disabled = false;
@@ -1270,7 +1442,7 @@
     if (automationEnabled) return '请先关闭自动管理并等待恢复后再添加账号。';
     if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return '账号 ID 需为有效正整数。';
     if (accounts.some((account) => account.id === id)) return `账号 ${id} 已在监控列表中。`;
-    accounts.push({ id, name: `监控账号 ${id}`, platform: 'unknown', group: 'temporary', status: 'ready', fixedRate: 1, accountRate: null, upstreamRate: null, cache: null, calls: 0, letter: id.slice(-2), rateMode: 'upstream', desiredSchedulable: null, resolved: false });
+    accounts.push({ id, name: `监控账号 ${id}`, platform: 'unknown', group: 'temporary', fallback: false, status: 'ready', fixedRate: 1, accountRate: null, upstreamRate: null, cache: null, calls: 0, letter: id.slice(-2), rateMode: 'upstream', desiredSchedulable: null, resolved: false });
     activePlatform = 'unknown';
     platformSelected = false;
     renderGroups();
@@ -1296,6 +1468,16 @@
     let result = value;
     for (const secret of [...secrets].sort((a, b) => b.length - a.length)) result = result.split(secret).join('[密钥已隐藏]');
     return result.replace(/Bearer\s+[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [已隐藏]').slice(0, 1500);
+  }
+  function safeHttpURL(value) {
+    const text = typeof value === 'string' ? value.trim() : '';
+    if (!text || [...secrets].some((secret) => text.includes(secret))) return '';
+    try {
+      const parsed = new URL(text);
+      return ['http:', 'https:'].includes(parsed.protocol) && parsed.hostname && !parsed.username && !parsed.password && !parsed.hash ? text : '';
+    } catch (_) {
+      return '';
+    }
   }
   function showMessage(message, kind = '') {
     const target = $('action-message');
@@ -1338,9 +1520,12 @@
     }
     config.upstream_rates_enabled = true;
     if (isObject(value.rule)) Object.assign(config.rule, value.rule);
+    const { quality_grades: gradeOverrides, ...baseRule } = config.rule;
     config.group_priorities = { ...defaults.group_priorities, ...(isObject(value.group_priorities) ? value.group_priorities : {}), temporary: 99 };
     config.group_rules = Object.fromEntries(groups.map((group) => [group.id, { ...defaultRule(group.id),
-      ...(isObject(value.group_rules) ? value.group_rules[group.id] : config.rule), max_rate_multiplier: value.group_rules?.[group.id]?.max_rate_multiplier ?? config.rule.max_rate_multiplier ?? .2 }]));
+      ...(isObject(value.group_rules) ? value.group_rules[group.id] : baseRule), max_rate_multiplier: value.group_rules?.[group.id]?.max_rate_multiplier ?? baseRule.max_rate_multiplier ?? .2 }]));
+    config.rule.quality_grades = Object.fromEntries(rankedGrades.map((key) =>
+      [key, { ...defaultQualityGrades[key], ...gradeOverrides?.[key] }]));
     config.platform_group_priorities = isObject(value.platform_group_priorities) ? copy(value.platform_group_priorities) : {};
     config.platform_group_rules = isObject(value.platform_group_rules) ? copy(value.platform_group_rules) : {};
     return config;
@@ -1356,8 +1541,7 @@
     if ($('event-clear')) $('event-clear').disabled = !configLoaded || busy || eventLog.length === 0;
   }
   function clearAccountSession(account) {
-    return { ...account, calls: 0, cache: null, complete: false, firstTokenSamples: 0,
-      firstTokenWindows: 0, firstTokenPeriods: 5,
+    return { ...account, calls: 0, cache: null, complete: false, qualityGrade: null, firstTokenSamples: 0,
       minimumInputTokens: null, excludedSmall: null, excludedUnknown: null,
       averageFirstTokenMs: null, firstTokenLimitReached: false, diagnostics: null,
       state: account.state === 'unsupported' ? 'unsupported' : 'observing', status: 'ready',
@@ -1374,6 +1558,8 @@
       accounts = accounts.map(clearAccountSession);
     }
     savedConfig = copy(config);
+    setQualityGradeFields(savedQualityGrades());
+    renderQualityGradeLegend();
     if (config.admin_api_key) secrets.add(config.admin_api_key);
     setField('admin-url', config.admin_url);
     setField('admin-api-key', config.admin_api_key);
@@ -1382,12 +1568,17 @@
     setField('window-minutes', config.window_minutes);
     setField('timeout-seconds', config.timeout_seconds);
     setField('collect-cache', true);
-    setField('recovery-samples', config.rule.recovery_samples);
     setField('cooldown-seconds', config.rule.cooldown_seconds);
     setField('action', config.rule.action);
     setField('priority-penalty', config.rule.priority_penalty);
     setField('rate-source', config.rule.rate_source);
     setField('automation-enabled', config.automation_enabled);
+    const instant = config.group_rules.excellent || config.rule;
+    setField('instant-eviction-enabled', instant.instant_eviction_enabled !== false);
+    setField('instant-eviction-samples', instant.instant_eviction_samples || 5);
+    setField('instant-eviction-hits', instant.instant_eviction_hits || 3);
+    setField('instant-eviction-cache', Number.isFinite(instant.instant_eviction_cache_ratio) ? instant.instant_eviction_cache_ratio * 100 : 50);
+    setField('instant-eviction-ttft', msToSeconds(instant.instant_eviction_ttft_ms || 60000));
     baseGroupPriorities = copy(config.group_priorities);
     platformGroupPriorities = copy(config.platform_group_priorities);
     groupRules = copy(config.group_rules);
@@ -1401,13 +1592,15 @@
       const key = String(id);
       const setting = settingByID.get(key);
       const group = groupFor(setting?.group)?.id || 'temporary';
-    const rateMode = setting?.rate_mode === 'fixed' ? 'fixed' : 'upstream';
+      const rateMode = setting?.rate_mode === 'fixed' ? 'fixed' : 'upstream';
       const fixedRate = typeof setting?.fixed_rate === 'number' ? setting.fixed_rate : null;
       const desiredSchedulable = typeof setting?.desired_schedulable === 'boolean' ? setting.desired_schedulable : null;
-      if (!accounts.some((account) => account.id === key)) accounts.push({ id: key, name: `账号 ${id}`, platform: setting?.platform || 'unknown', group, status: 'ready', state: 'unknown', fixedRate: fixedRate ?? 1, accountRate: null, upstreamRate: null, cache: null, calls: 0, letter: key.slice(-2), rateMode, desiredSchedulable });
+      const fallback = setting?.fallback === true;
+      if (!accounts.some((account) => account.id === key)) accounts.push({ id: key, name: `账号 ${id}`, platform: setting?.platform || 'unknown', group, fallback, status: 'ready', state: 'unknown', fixedRate: fixedRate ?? 1, accountRate: null, upstreamRate: null, cache: null, calls: 0, letter: key.slice(-2), rateMode, desiredSchedulable });
       else {
         const account = accounts.find((item) => item.id === key);
         account.group = group;
+        account.fallback = fallback;
         account.rateMode = rateMode;
         account.fixedRate = fixedRate ?? 1;
         account.desiredSchedulable = desiredSchedulable;
@@ -1421,6 +1614,7 @@
     updateAutomationGate();
   }
   function readConfig(rulePlatform = null) {
+    const qualityGrades = rulePlatform === null ? savedQualityGrades() : readQualityGradeFields();
     captureRuleEditor();
     for (const id of ['poll-seconds', 'timeout-seconds']) {
       if (!$(id).value.trim() || !$(id).checkValidity()) { $(id).reportValidity(); throw new Error('请填写有效的采集间隔和请求超时。'); }
@@ -1436,12 +1630,13 @@
       account_settings: accounts.map((account) => ({ account_id: Number(account.id), group: groupFor(account.group)?.id || 'temporary',
         platform: account.platform === 'unknown' ? '' : account.platform,
         rate_mode: account.rateMode === 'fixed' ? 'fixed' : 'upstream',
+        ...(account.fallback === true ? { fallback: true } : {}),
         ...(typeof account.desiredSchedulable === 'boolean' ? { desired_schedulable: account.desiredSchedulable } : {}),
         ...(Number.isFinite(account.fixedRate) ? { fixed_rate: account.fixedRate } : {}) })),
       group_priorities: copy(baseGroupPriorities), group_rules: copy(groupRules),
       platform_group_priorities: copy(rulePlatform ? { ...savedConfig.platform_group_priorities, [rulePlatform]: platformGroupPriorities[rulePlatform] } : platformGroupPriorities),
       platform_group_rules: copy(rulePlatform ? { ...savedConfig.platform_group_rules, [rulePlatform]: platformGroupRules[rulePlatform] } : platformGroupRules),
-      rule: { ...defaults.rule, ...(savedConfig?.rule || {}) },
+      rule: { ...defaults.rule, ...(savedConfig?.rule || {}), quality_grades: qualityGrades },
     };
   }
   async function saveConfig(test = false, rulePlatform = null) {
@@ -1487,9 +1682,12 @@
       : hasSetting ? mode : ['fixed', 'upstream', 'default', 'waiting'].includes(raw.rate_mode) ? raw.rate_mode : mode;
     const shownFixed = hasSetting ? fixedRate : Number.isFinite(raw.fixed_rate) ? raw.fixed_rate : fixedRate;
     const state = samplingActive || raw.state === 'unsupported' ? raw.state : 'observing';
-    return { id, name: safeText(raw.name, `账号 ${id}`), platform: raw.platform || previous?.platform || setting?.platform || 'unknown', type: raw.type,
+    return { id, name: safeText(raw.name, `账号 ${id}`), baseUrl: safeHttpURL(raw.base_url) || previous?.baseUrl || '',
+      platform: raw.platform || previous?.platform || setting?.platform || 'unknown', type: raw.type,
       availability: samplingActive ? safeText(raw.availability_reason, '') : '',
-      group: groupFor(setting?.group)?.id || previous?.group || 'temporary', status: ['paused', 'deprioritized', 'manual_change'].includes(state) ? 'exception' : 'ready',
+      group: groupFor(setting?.group)?.id || previous?.group || 'temporary', fallback: raw.fallback === true || setting?.fallback === true || previous?.fallback === true,
+      fallbackState: samplingActive ? safeText(raw.fallback_state, '') : previous?.fallbackState || '', fallbackAttempt: samplingActive ? Number(raw.fallback_attempt) || 0 : previous?.fallbackAttempt || 0,
+      status: ['paused', 'deprioritized', 'manual_change'].includes(state) ? 'exception' : 'ready',
       fixedRate: shownFixed, desiredSchedulable, resolved: raw.read_ok === true,
       accountRate: local, upstreamRate: upstream, cache: samplingActive && Number.isFinite(raw.cache_ratio) ? raw.cache_ratio * 100 : null,
       calls: samplingActive ? Number(raw.requests) || 0 : 0, complete: samplingActive && raw.complete === true, letter: id.slice(-2),
@@ -1497,11 +1695,14 @@
       excludedSmall: samplingActive && Number.isInteger(raw.excluded_small_requests) && raw.excluded_small_requests >= 0 ? raw.excluded_small_requests : null,
       excludedUnknown: samplingActive && Number.isInteger(raw.excluded_unknown_requests) && raw.excluded_unknown_requests >= 0 ? raw.excluded_unknown_requests : null,
       rateMode: shownMode, reason: samplingActive ? safeText(raw.reason, '') : '',
+      qualityGrade: samplingActive ? raw.quality_grade : null,
+      qualityGradeCacheRatio: samplingActive ? raw.quality_grade_cache_ratio : null,
+      qualityCounts: samplingActive ? {
+        excellent: Number(raw.quality_excellent_requests) || 0, good: Number(raw.quality_good_requests) || 0,
+        fair: Number(raw.quality_fair_requests) || 0, abnormal: Number(raw.quality_abnormal_requests) || 0,
+        unknown: Number(raw.quality_unknown_requests) || 0, qualified: Number(raw.quality_qualified_requests) || 0,
+      } : null,
       averageFirstTokenMs: samplingActive && Number.isFinite(raw.average_first_token_ms) ? raw.average_first_token_ms : null, firstTokenSamples: samplingActive ? Number(raw.first_token_samples) || 0 : 0,
-      firstTokenWindows: samplingActive && Number.isInteger(raw.first_token_windows) ? raw.first_token_windows : null,
-      firstTokenPeriods: samplingActive ? Number(raw.first_token_periods) || 5 : 5,
-      firstTokenPeriodAverageMs: samplingActive && Number.isFinite(raw.first_token_period_average_ms) ? raw.first_token_period_average_ms : null,
-      firstTokenPeriodSamples: samplingActive && Number.isInteger(raw.first_token_period_samples) ? raw.first_token_period_samples : null,
       firstTokenLimitReached: samplingActive && raw.first_token_limit_reached === true,
       state, schedulable: raw.schedulable, priority: Number.isFinite(raw.priority) ? raw.priority : null,
       syncError: automationEnabled && !resetSessionPending && (samplingActive || raw.state === 'unknown' && raw.read_ok === false) ? safeText(raw.error, '') : '',
@@ -1511,12 +1712,13 @@
     return {
       statusSince: Date.parse(raw.status_since), badWindows: raw.quality_bad_windows, goodWindows: raw.quality_good_windows,
       sampling: raw.quality_sampling && typeof raw.quality_sampling === 'object' && !Array.isArray(raw.quality_sampling) ? raw.quality_sampling : null,
+      instantTrigger: raw.instant_eviction_trigger || '',
       scanLimitReached: raw.quality_scan_limit_reached === true,
       failureKind: raw.failure_kind, failureCount: raw.failure_count, temporaryFailures: raw.temporary_failures,
       recoveryAttempts: raw.recovery_attempts, recoveryFailures: raw.recovery_failures,
       lastFailureAt: Date.parse(raw.last_failure_at), lastRecoveryAttemptAt: Date.parse(raw.last_recovery_attempt_at),
       nextRetryAt: Date.parse(raw.next_retry_at), tier: raw.degradation_level, trial: raw.recovery_trial === true,
-      recoveryStartedAt: Date.parse(raw.recovery_started_at), recoveryDeadline: Date.parse(raw.recovery_deadline),
+      recoveryStartedAt: Date.parse(raw.recovery_started_at),
       errorRequests: raw.error_metrics_available === true && Number.isInteger(raw.error_requests) && raw.error_requests >= 0 ? raw.error_requests : null,
     };
   }
@@ -1547,7 +1749,7 @@
       const account = raw ? normalizeAccount(raw, previous, settingByID.get(id))
         : previous ? (sessionChanged || !samplingActive ? clearAccountSession(previous) : previous)
         : { id, name: `账号 ${id}`, platform: 'unknown', group: 'temporary', status: 'ready', fixedRate: 1, accountRate: null,
-          upstreamRate: null, cache: null, calls: 0, firstTokenWindows: 0, firstTokenPeriods: 5, letter: id.slice(-2), rateMode: 'fixed' };
+          upstreamRate: null, cache: null, calls: 0, letter: id.slice(-2), rateMode: 'fixed' };
       // Row handlers keep the account reference while the account data stays the same.
       return sameData(previous, account) ? previous : account;
     });
@@ -1708,8 +1910,23 @@
     const id = editingAccount.id;
     const account = accounts.find((item) => item.id === id);
     if (!account) return;
-    const previous = { group: account.group, rateMode: account.rateMode, fixedRate: account.fixedRate };
+    const previous = { group: account.group, fallback: account.fallback, rateMode: account.rateMode, fixedRate: account.fixedRate };
     const nextGroup = $('edit-group').value;
+    const fallback = $('edit-fallback').checked;
+    if (fallback && nextGroup === 'temporary') {
+      $('edit-rate-error').textContent = '临时组账号不能设置托底资格。';
+      $('edit-rate-error').hidden = false;
+      return;
+    }
+    if (fallback) {
+      const platform = account.platform || 'unknown';
+      const count = accounts.filter((item) => item.id !== id && item.fallback && (item.platform || 'unknown') === platform).length;
+      if (count >= 2) {
+        $('edit-rate-error').textContent = '每个平台最多设置 2 个托底账号。';
+        $('edit-rate-error').hidden = false;
+        return;
+      }
+    }
     if (nextGroup !== 'temporary' && mode === 'fixed' && !Number.isFinite(fixedRate)) {
       $('edit-rate-error').textContent = '进入调用组前必须填写固定倍率。';
       $('edit-rate-error').hidden = false;
@@ -1717,6 +1934,7 @@
       return;
     }
     account.group = nextGroup;
+    account.fallback = fallback;
     account.rateMode = mode;
     if (mode === 'fixed') account.fixedRate = fixedRate;
     $('edit-rate-error').hidden = true;
@@ -1767,19 +1985,33 @@
   $('save-config').addEventListener('click', () => saveConfig(false));
   $('group-rules-list').addEventListener('input', updateRuleInputs);
   $('group-rules-list').addEventListener('change', updateRuleInputs);
+  initializeQualityGradeFields();
+  renderQualityGradeLegend();
+  $('quality-grade-fields').addEventListener('input', updateRuleInputs);
+  for (const id of ['instant-eviction-enabled', 'instant-eviction-samples', 'instant-eviction-hits', 'instant-eviction-cache', 'instant-eviction-ttft']) {
+    const control = $(id);
+    control.addEventListener('input', updateRuleInputs);
+    control.addEventListener('change', updateRuleInputs);
+  }
   $('reset-rules').addEventListener('click', () => {
     if ($('reset-rules').disabled) return;
     for (const input of document.querySelectorAll('[data-rule-group] [data-field]')) {
       if (input.type === 'checkbox') input.checked = input.dataset.defaultValue === 'true';
       else input.value = input.dataset.defaultValue;
     }
+    setField('instant-eviction-enabled', true);
+    setField('instant-eviction-samples', 5);
+    setField('instant-eviction-hits', 3);
+    setField('instant-eviction-cache', 50);
+    setField('instant-eviction-ttft', 60);
+    setQualityGradeFields(defaultQualityGrades);
     updateRuleInputs();
-    $('save-message').textContent = `${platformNames[activePlatform] || activePlatform} 的分组规则与优先级已恢复默认，请保存规则后生效。`;
+    $('save-message').textContent = `${platformNames[activePlatform] || activePlatform} 的分组规则与共享质量等级阈值已恢复默认，保存后生效。`;
   });
   $('save-rules').addEventListener('click', async () => {
     if (automationEnabled) return;
     const success = await saveConfig(false, activePlatform);
-    $('save-message').textContent = success ? '当前平台的调用组规则已保存。' : '未保存成功，请检查设置并重试。';
+    $('save-message').textContent = success ? '当前平台的分组规则与共享质量等级阈值已保存。' : '未保存成功，请检查设置并重试。';
   });
   $('event-prev').addEventListener('click', () => { eventPage -= 1; renderEventPage(); });
   $('event-next').addEventListener('click', () => { eventPage += 1; renderEventPage(); });

@@ -45,20 +45,29 @@
   await page.clock.runFor(1500);
   assert(await ui.locator('.section-nav a[href=\"#view-groups\"]').evaluate((node) => node.classList.contains('active')), 'management nav remains active after smooth scrolling');
   assert(await ui.locator('[data-rule-group]').count() === 5 && await ui.locator('#rule-group').count() === 0, 'four rule cards plus always-on, no group dropdown');
-  assert((await ui.locator('[data-rule-group=always_on] input').evaluateAll((inputs) => inputs.map((input) => input.dataset.field).sort())).join('|') === 'min-input-tokens|priority|retry-seconds', 'always-on offers priority, retry base and sampling threshold but no quality overrides');
+  assert((await ui.locator('[data-rule-group=always_on] input').evaluateAll((inputs) => inputs.map((input) => input.dataset.field).sort())).join('|') === 'min-input-tokens|priority|retry-seconds|window-seconds', 'always-on offers priority, retry base, sampling threshold and window duration');
   assert(await field('always_on', 'priority').inputValue() === '5' && await field('always_on', 'retry-seconds').inputValue() === '300', 'always-on uses priority 5 and a 300s default');
+  assert(await field('always_on', 'window-seconds').inputValue() === '1800' && await field('excellent', 'window-seconds').inputValue() === '1800', 'quality windows default to a 30-minute maximum duration');
   const tokenFields = ui.locator('[data-rule-group] [data-field="min-input-tokens"]');
   assert(await tokenFields.count() === 5 && (await tokenFields.evaluateAll((inputs) => inputs.map((input) => input.value))).every((value) => value === '40000'), 'all five call groups default to a 40,000-input-token sampling threshold');
-  assert(await field('excellent', 'trigger-samples').inputValue() === '2' && await field('excellent', 'recovery-samples').inputValue() === '2' &&
-    await field('excellent', 'trigger-samples').getAttribute('min') === '2' && await field('excellent', 'sample-count').count() === 0, 'legacy one-window rules are floored to two, sample size is not editable');
+  assert(await field('excellent', 'trigger-samples').inputValue() === '2' &&
+    await field('excellent', 'trigger-samples').getAttribute('min') === '2' && await field('excellent', 'sample-count').count() === 0 &&
+    await field('excellent', 'recovery-samples').count() === 0 && await field('excellent', 'recovery-seconds').count() === 0,
+    'legacy one-window rules are floored to two and recovery uses one complete window');
+  assert(await ui.locator('#instant-eviction-enabled').isChecked() && await ui.locator('#instant-eviction-samples').inputValue() === '5' &&
+    await ui.locator('#instant-eviction-hits').inputValue() === '3' && await ui.locator('#instant-eviction-cache').inputValue() === '50' &&
+    await ui.locator('#instant-eviction-ttft').inputValue() === '60', 'instant eviction defaults to a five-request roll with three hits');
   const samplingRule = await ui.locator('#view-rules > .rules-sampling-note').first().innerText();
   assert(samplingRule.includes('缓存比例取全部 20 次有效调用的算术平均') &&
-    samplingRule.includes('首字时间样本满 20 次后，取中间 16 个值的算术平均') &&
+    samplingRule.includes('首字时间均取全部 20 次有效调用的算术平均') &&
     (await ui.locator('[data-rule-group=excellent] .setting-row').filter({ hasText: '独占缓存下限' }).innerText()).includes('最近 20 次有效调用'),
-    'sampling and exclusive rules explain the all-sample cache mean and TTFT trimming');
+    'sampling and exclusive rules explain the all-sample cache and TTFT means');
   assert(await ui.locator('#view-groups input[type=number]').count() === 0, 'priorities edited only in rule cards');
   assert(await ui.locator('.group-section').count() === 6 && await ui.locator('#flow-steps .flow-step').count() === 5 &&
-    (await ui.locator('#flow-steps .parallel').innerText()).replace(/\s/g, '') === '常开·并行P5', 'always-on has a parallel path; temporary excluded from routing');
+    (await ui.locator('#flow-steps .parallel').innerText()).replace(/\s/g, '') === '常用组·并行P5', 'the always-on group uses the new parallel route label');
+  assert((await ui.locator('.group-section h3').allTextContents()).join('|') === '常用组|优先组|次选组|待选组|备用组|临时组' &&
+    await ui.locator('[data-group-id=excellent] .expand-button').getAttribute('aria-label') === '折叠优先组',
+    'the management headings and accessible controls use the new group names');
   assert(await ui.locator('#monitor-empty').isVisible() && await ui.locator('#monitor-group-list .monitor-group-card').count() === 0, 'monitor shows a single empty state when there are no accounts');
   const collapseButton = ui.locator('[data-group-id=excellent] .expand-button');
   const collapseBox = await collapseButton.boundingBox();
@@ -94,7 +103,7 @@
       rate_mode: 'upstream', fixed_rate: null, account_rate: 1, upstream_rate: null, requests: 20,
       cache_ratio: .78, complete: true, average_first_token_ms: 850, first_token_samples: 20 };
     window.mock.snapshot = { ...window.mock.snapshot, version: '0.1.2-Beta1', mode: 'monitoring', accounts: [
-      { ...a, id: 2081, name: '主力 API Key', platform: 'openai', upstream_rate: 1.3 },
+      { ...a, id: 2081, name: '主力 API Key', platform: 'openai', upstream_rate: 1.3, base_url: 'https://relay.example.com/v1' },
       { ...a, id: 2082, name: '备用 API Key', platform: 'openai', group: 'good', state: 'unavailable', schedulable: false,
         effective_rate: 1,
         availability_reason: '账号过载至 2026-11-18T07:00:00Z', reason: '账号过载至 2026-11-18T07:00:00Z', requests: 0, cache_ratio: null, average_first_token_ms: null, first_token_samples: 14 },
@@ -106,6 +115,10 @@
   await ui.locator('#top-version').getByText('v0.1.2-Beta1', { exact: true }).waitFor();
   await ui.locator('#platform-select').selectOption('openai');
   await row('2081').getByText('主力 API Key', { exact: true }).waitFor();
+  assert(await row('2081').locator('.account-base-url').getAttribute('href') === 'https://relay.example.com/v1' &&
+    await row('2081').locator('.account-base-url').getAttribute('target') === '_blank' &&
+    await row('2081').locator('.account-base-url').getAttribute('rel') === 'noopener noreferrer',
+    'account address is a safe external link');
   assert(await ui.locator('.account-row').count() === 2, 'management lists every configured account regardless of host availability');
   const monitor = ui.locator('#monitor-group-list');
   const monitorRow = (id) => monitor.locator(`[data-monitor-account-id="${id}"]`);
@@ -173,14 +186,37 @@
   assert(!(await ui.locator('#action-message').innerText()).includes('ui-secret-canary') && !(await ui.locator('#action-message').innerText()).includes('宿主未完成请求'), 'specific host error is shown without leaking the key');
   await page.evaluate(() => { window.mock.rejectTypes = []; });
   checks.push('specific host errors are shown');
+  const gradeCache = (grade) => ui.locator(`#quality-${grade}-cache`);
+  const gradeTTFT = (grade) => ui.locator(`#quality-${grade}-ttft`);
+  const gradeLegend = ui.locator('#quality-grade-legend');
+  assert(await ui.locator('[data-field=cache-enabled], [data-field=ttft-enabled], [data-field=confirmation-seconds]').count() === 0,
+    'legacy per-group limits and abnormal confirmation duration are removed');
+  assert(await gradeCache('healthy').inputValue() === '90' && await gradeTTFT('fair').inputValue() === '20' &&
+    (await gradeLegend.textContent()).includes('优秀：缓存 ≥90% 且首字 ≤8 秒'), 'shared grade fields and legend use the default policy');
+  const beforeInvalidGrades = JSON.stringify(await saved());
+  for (const [input, invalid, restored, message] of [
+    [gradeCache('healthy'), '101', '90', '须为 0–100%'],
+    [gradeTTFT('fair'), '19.9995', '20', '秒，最多 3 位小数'],
+    [gradeCache('healthy'), '79', '90', '缓存下限不得递增'],
+    [gradeTTFT('fair'), '11.999', '20', '首字上限不得递减'],
+  ]) {
+    await input.fill(invalid);
+    await ui.locator('#save-rules').click();
+    await ui.locator('#action-message').getByText(new RegExp(message)).waitFor();
+    assert(JSON.stringify(await saved()) === beforeInvalidGrades, 'an invalid grade policy is not saved');
+    await input.fill(restored);
+  }
+  await gradeCache('healthy').fill('92.5');
+  await gradeCache('good').fill('85');
+  await gradeTTFT('good').fill('18');
+  assert((await gradeLegend.textContent()).includes('优秀：缓存 ≥90% 且首字 ≤8 秒'), 'unsaved threshold edits do not affect the monitor legend');
   await field('excellent', 'priority').fill('80');
-  await field('excellent', 'cache-enabled').check();
-  await field('excellent', 'cache-minimum').fill('55');
-  await field('excellent', 'ttft-enabled').check();
-  await field('excellent', 'ttft-maximum').fill('1200');
+  await field('excellent', 'window-seconds').fill('1200');
   await field('excellent', 'retry-seconds').fill('151');
-  await field('excellent', 'confirmation-seconds').fill('180');
-  await field('excellent', 'recovery-seconds').fill('330');
+  await ui.locator('#instant-eviction-samples').fill('6');
+  await ui.locator('#instant-eviction-hits').fill('4');
+  await ui.locator('#instant-eviction-cache').fill('45');
+  await ui.locator('#instant-eviction-ttft').fill('55');
   await field('always_on', 'retry-seconds').fill('320');
   const excellentThreshold = field('excellent', 'min-input-tokens');
   for (const invalid of ['0', '40000.5']) {
@@ -189,40 +225,48 @@
   }
   await excellentThreshold.fill('56000');
   await field('always_on', 'min-input-tokens').fill('48000');
-  assert(await field('excellent', 'elite-cache-minimum').inputValue() === '80' && await field('excellent', 'elite-ttft-maximum').inputValue() === '10000', 'independent exclusive thresholds default to 80 percent and 10000 ms');
+  assert(await field('excellent', 'elite-cache-minimum').inputValue() === '80' && await field('excellent', 'elite-ttft-maximum').inputValue() === '10', 'independent exclusive thresholds default to 80 percent and 10 seconds');
   await field('excellent', 'elite-enabled').check();
   await field('excellent', 'elite-cache-minimum').fill('85');
-  await field('excellent', 'elite-ttft-maximum').fill('8000');
+  await field('excellent', 'elite-ttft-maximum').fill('8');
   await field('good', 'priority').fill('1');
-  await field('good', 'ttft-enabled').check();
-  await field('good', 'ttft-maximum').fill('2500');
-  assert(await field('excellent', 'cache-minimum').evaluate((node) => node.classList.contains('rule-customized') && getComputedStyle(node).color === 'rgb(20, 119, 95)') &&
+  assert(await gradeCache('healthy').evaluate((node) => node.classList.contains('rule-customized') && getComputedStyle(node).color === 'rgb(20, 119, 95)') &&
     await excellentThreshold.evaluate((node) => node.classList.contains('rule-customized') && getComputedStyle(node).color === 'rgb(20, 119, 95)') &&
-    !await field('excellent', 'confirmation-seconds').evaluate((node) => node.classList.contains('rule-customized')), 'changed parameters turn green while default values retain their normal style');
+    !await gradeTTFT('healthy').evaluate((node) => node.classList.contains('rule-customized')), 'changed parameters turn green while default values retain their normal style');
   await save(() => ui.locator('#save-rules').click());
   let c = await saved();
-  assert(c.platform_group_rules.openai.excellent.min_requests === 20 && c.platform_group_rules.openai.excellent.min_cache_ratio === .55 && c.platform_group_rules.openai.excellent.cooldown_seconds === 151 &&
-    c.platform_group_rules.openai.excellent.recovery_seconds === 330 && c.platform_group_rules.openai.always_on.cooldown_seconds === 320, 'quality rules and always-on retry seconds saved exactly');
+  assert(c.rule.quality_grades.healthy.min_cache_ratio === .925 && c.rule.quality_grades.good.min_cache_ratio === .85 &&
+    c.rule.quality_grades.good.max_first_token_ms === 18000 && !c.platform_group_rules.openai.excellent.quality_grades &&
+    (await gradeLegend.textContent()).includes('优秀：缓存 ≥92.5% 且首字 ≤8 秒'), 'grade thresholds save to the shared rule and drive the monitor legend');
+  assert(c.platform_group_rules.openai.excellent.min_requests === 20 && c.platform_group_rules.openai.excellent.cooldown_seconds === 151 &&
+    c.platform_group_rules.openai.excellent.quality_window_seconds === 1200 &&
+    c.platform_group_rules.openai.excellent.recovery_samples === 1 && c.platform_group_rules.openai.excellent.recovery_seconds === 0 && c.platform_group_rules.openai.always_on.cooldown_seconds === 320, 'quality rules and always-on retry seconds saved exactly');
+  assert(['excellent', 'good', 'general', 'reserve'].every((group) => {
+    const rule = c.platform_group_rules.openai[group];
+    return rule.instant_eviction_samples === 6 && rule.instant_eviction_hits === 4 && rule.instant_eviction_cache_ratio === .45 && rule.instant_eviction_ttft_ms === 55000;
+  }), 'instant eviction settings are shared across all ordinary groups');
   assert(c.platform_group_rules.openai.excellent.min_input_tokens === 56000 && c.platform_group_rules.openai.always_on.min_input_tokens === 48000, 'sampling thresholds are saved as exact token counts for both group types');
-  assert(c.platform_group_rules.openai.good.max_average_first_token_ms === 2500 && c.platform_group_priorities.openai.excellent === 80, 'independent group rules and priority');
+  assert(c.platform_group_priorities.openai.excellent === 80, 'independent group rules and priority');
   assert(c.platform_group_rules.openai.excellent.exclusive_min_cache_ratio === .85 && c.platform_group_rules.openai.excellent.exclusive_max_average_first_token_ms === 8000, 'exclusive thresholds save independently of ordinary thresholds');
-  assert((await ui.locator('#route-order').innerText()).replace(/\s/g, '') === '2良好3一般', 'populated groups keep their fixed route order and ranks');
-  assert((await ui.locator('[data-group-id=excellent] .group-settings-summary').innerText()).includes('1200 ms') && (await ui.locator('[data-group-id=excellent] .group-badge').innerText()).includes('80'), 'management settings summary');
+  assert((await ui.locator('#route-order').innerText()).replace(/\s/g, '') === '2次选组3待选组', 'populated groups keep their fixed route order and renamed labels');
+  assert((await ui.locator('[data-group-id=excellent] .group-settings-summary').innerText()).includes('2 个完整异常窗口') && (await ui.locator('[data-group-id=excellent] .group-badge').innerText()).includes('80'), 'management settings summary');
   await ui.locator('#platform-select').selectOption('anthropic');
+  assert(await gradeCache('healthy').inputValue() === '92.5' && await gradeTTFT('good').inputValue() === '18', 'grade thresholds stay shared when switching platforms');
   assert(await excellentThreshold.inputValue() === '40000' && await field('always_on', 'min-input-tokens').inputValue() === '40000', 'OpenAI threshold changes do not affect the Anthropic platform');
   assert(await ui.locator('#runtime-platform').innerText() === 'Anthropic', 'runtime summary follows platform selection without a group renderer');
   assert(await ui.locator('.account-row').count() === 1 && await field('excellent', 'priority').inputValue() === '6', 'platform defaults independent');
-  assert(await field('excellent', 'elite-cache-minimum').inputValue() === '80' && await field('excellent', 'elite-ttft-maximum').inputValue() === '10000', 'exclusive thresholds are isolated by platform');
+  assert(await field('excellent', 'elite-cache-minimum').inputValue() === '80' && await field('excellent', 'elite-ttft-maximum').inputValue() === '10', 'exclusive thresholds are isolated by platform');
   assert(await monitor.locator('.monitor-group-card').count() === 1 && await ui.locator('#overview-total').innerText() === '1' &&
     await ui.locator('#monitor-empty').isHidden() && await ui.locator('#route-order').isHidden() && (await monitor.innerText()).includes('待定不调用'), 'temporary accounts show status in monitoring without entering routing');
   await field('excellent', 'priority').fill('60');
   await excellentThreshold.fill('52000');
   await save(() => ui.locator('#save-rules').click());
   await ui.locator('#platform-select').selectOption('openai');
-  assert(await field('excellent', 'priority').inputValue() === '80' && await field('excellent', 'ttft-maximum').inputValue() === '1200', 'platform round trip');
+  assert(await field('excellent', 'priority').inputValue() === '80' &&
+    await field('excellent', 'window-seconds').inputValue() === '1200', 'platform round trip');
   assert(await excellentThreshold.inputValue() === '56000' && await field('always_on', 'min-input-tokens').inputValue() === '48000', 'thresholds survive platform round trip independently');
   assert(await field('excellent', 'priority').evaluate((node) => node.classList.contains('rule-customized')), 'saved non-default parameters stay highlighted after a platform round trip');
-  assert(await field('excellent', 'elite-cache-minimum').inputValue() === '85' && await field('excellent', 'elite-ttft-maximum').inputValue() === '8000', 'exclusive thresholds round trip');
+  assert(await field('excellent', 'elite-cache-minimum').inputValue() === '85' && await field('excellent', 'elite-ttft-maximum').inputValue() === '8', 'exclusive thresholds round trip');
   checks.push('platform/group rule isolation, priorities and management summaries');
   const transfer = await inner.evaluateHandle(() => new DataTransfer());
   await row('2082').dispatchEvent('dragstart', { dataTransfer: transfer });
@@ -260,7 +304,7 @@
   await ui.locator('#edit-group').selectOption('always_on');
   await save(() => ui.locator('#edit-save-button').click());
   await ui.locator('#account-dialog').waitFor({ state: 'hidden' });
-  assert((await ui.locator('#route-order .parallel').innerText()) === '常开 · 并行', 'always-on account creates a parallel route');
+  assert((await ui.locator('#route-order .parallel').innerText()) === '常用组 · 并行', 'always-on account creates a parallel route');
   await save(() => ui.locator('#automation-toggle').click());
   assert((await saved()).automation_enabled, 'automation saved');
   assert((await ui.locator('#automation-toggle').innerText()) === '停止监控', 'explicit stop-monitor label');
@@ -367,9 +411,12 @@
     }
   }
   await monitorButton('2081').click();
+  assert(await ui.locator('#runtime-detail-base-url').getAttribute('href') === 'https://relay.example.com/v1' &&
+    await ui.locator('#runtime-detail-base-url').innerText() === 'https://relay.example.com/v1',
+    'runtime details expose the same account address');
   assert(await ui.locator('#runtime-detail-cache').innerText() === '78.0% · 20 次' &&
-    (await ui.locator('#runtime-detail-ttft').innerText()).includes('850 ms · 原始窗口值 · 判断均值16'),
-    'monitor displays the all-sample cache mean and the trimmed TTFT mean');
+    (await ui.locator('#runtime-detail-ttft').innerText()).includes('850 ms · 当前窗口均值 · 20 / 20'),
+    'monitor displays all-sample cache and TTFT means');
   await ui.locator('[data-close-runtime]').last().click();
   await page.evaluate(() => {
     const since = new Date().toISOString();
@@ -415,7 +462,7 @@
       quality_sampling: { window_known: true, min_input_tokens: 48000, requests: 9, first_token_samples: 8,
         excluded_small_requests: 7, excluded_unknown_requests: 0, bad_windows: 0, good_windows: 0,
         history: [window.qualityWindow(at(-42), { min_input_tokens: 48000, cache_ratio: .335, average_first_token_ms: 1510,
-          excluded_small_requests: 5, excluded_unknown_requests: 1, result: 'unknown', reason: '常开组仅观察', models: [
+          excluded_small_requests: 5, excluded_unknown_requests: 1, result: 'unknown', reason: '常用组仅观察', models: [
             { model: 'always-fixture', request_type: 'stream', requests: 20, cache_ratio: .335, average_first_token_ms: 1510, first_token_samples: 20 },
           ] })] },
     });
@@ -431,7 +478,7 @@
     (await monitorButton('2081').locator('.monitor-retry-countdown').innerText()).startsWith('重试剩余 ') &&
     await monitorButton('2082').locator('.monitor-retry-countdown').count() === 0 &&
     !(await unavailable('reserve').innerText()).includes('运行监控后检测到宿主'), 'unavailable rows use recovery/manual status labels without repeating the full explanation');
-  assert(await unavailable('reserve').locator('.monitor-identity').innerText() === '备用 API Key\nID 2082' &&
+  assert((await unavailable('reserve').locator('.monitor-identity').innerText()).startsWith('备用 API Key\nID 2082 ·') &&
     (await unavailable('reserve').locator('thead th').allTextContents()).join('|') === '账号|采用倍率|调度情况|当前进度|缓存比例|平均首字时间|运行状态', 'unavailable rows reuse the current and period layout');
   assert(await row('2081').locator('.row-edit').isDisabled() && await row('2082').locator('.row-schedule').isDisabled(), 'exception account settings stay locked while running');
   assert(await monitorRow('2081').count() === 1 && await monitorRow('2081').evaluate((node) =>
@@ -439,6 +486,9 @@
   'current and previous rows share one identity, rate, schedule and state');
   assert(await historyRows('2081').count() === 3 &&
     (await historyRows('2081').nth(0).innerText()).includes('45.1%') &&
+    await historyRows('2081').nth(0).locator('.monitor-period-cell .quality-grade').innerText() === '异常' &&
+    await historyRows('2081').nth(1).locator('.monitor-period-cell .quality-grade').innerText() === '优秀' &&
+    await historyRows('2081').nth(2).locator('.monitor-period-cell .quality-grade').innerText() === '待评估' &&
     await historyRows('2081').nth(0).isVisible() && await historyRows('2081').nth(1).isHidden() &&
     await historyRows('2081').nth(2).isHidden(), 'period one is visible and later periods are collapsed');
   const windowMetric = (row, name) => row.locator(`.monitor-window-${name}`).innerText();
@@ -452,7 +502,8 @@
     previousCache.includes('92.2%') && previousSample.includes('周期 2') && previousSample.includes('有效 20/20') &&
     (await windowMetric(historyRows('2081').nth(1), 'ttft')).includes('812ms') &&
     !(await monitor.innerText()).includes('gpt-fixture') && !(await monitor.innerText()).includes('scan-capped-fixture') &&
-    await monitorRow('2081').locator('.monitor-identity').innerText() === '主力 API Key\nID 2081', `cycle labels and times live with TTFT (${newestCache}|${previousCache}|${previousSample})`);
+    await monitorRow('2081').locator('.monitor-identity strong').innerText() === '主力 API Key' &&
+    (await monitorRow('2081').locator('.monitor-identity small').innerText()).startsWith('ID 2081 ·'), `cycle labels and times live with TTFT (${newestCache}|${previousCache}|${previousSample})`);
   const currentProgress = monitorRow('2081').locator('.monitor-current-progress');
   const currentSample = await currentProgress.innerText();
   assert(currentSample.includes('有效 6/20') && currentSample.includes('剔除 3：小请求 2 / 容量未知 1') &&
@@ -561,7 +612,7 @@
   assert((await ui.locator('#runtime-sync-error').innerText()).includes('采集 / 同步错误') &&
     await detail('error') === '管理 API 连接失败或超时：[密钥已隐藏] <em>transport</em>' &&
     await ui.locator('#runtime-detail-error em').count() === 0, 'management diagnostics are plain text, redacted and distinct from model-request errors');
-  assert((await detail('quality-windows')).includes('异常 2 / 2（至少 3 分）') && (await detail('quality-windows')).includes('健康 0 / 2（至少试运行 5 分）'), 'quality progress includes count and time thresholds');
+  assert((await detail('quality-windows')).includes('异常 2 / 2 · 恢复需 1 个完整非异常窗口'), 'quality progress includes the fault threshold and one-window recovery rule');
   const currentWindows = ui.locator('#runtime-quality-current-windows > li');
   const completedWindows = ui.locator('#runtime-quality-windows > li');
   const detailFilter = await detail('filter');
@@ -572,7 +623,7 @@
     'model usage shows all 20 calls across models and their own TTFT sample counts');
   const firstWindowLines = await completedWindows.nth(0).locator('.runtime-window-line').allTextContents();
   assert(await completedWindows.count() === 3 &&
-    JSON.stringify(await completedWindows.locator('strong').allTextContents()) === JSON.stringify(['窗口 1 · 异常', '窗口 2 · 健康', '窗口 3 · 未知']) &&
+    JSON.stringify(await completedWindows.locator('strong').allTextContents()) === JSON.stringify(['窗口 1 · 异常', '窗口 2 · 优秀', '窗口 3 · 未知']) &&
     (await completedWindows.nth(0).innerText()).includes('账号窗口整体缓存过低') &&
     (await completedWindows.nth(0).innerText()).includes('剔除 5：小请求 4 / 容量未知 1') &&
     (await completedWindows.nth(1).innerText()).includes('缓存 92.2% · 首字 812 ms') &&
@@ -596,6 +647,50 @@
     .map((name) => [name, new Date(window.mock.snapshot.accounts[0][name]).toLocaleString('zh-CN', { hour12: false })])));
   assert(await detail('status-since') === timestamps.status_since && await detail('last-failure') === timestamps.last_failure_at &&
     await detail('last-attempt') === timestamps.last_recovery_attempt_at && (await currentWindows.nth(0).innerText()).includes(timestamps.status_since), 'status, failure, attempt and evaluation timestamps come from the snapshot');
+  const qualityLabel = monitorRow('2081').locator('.quality-grade');
+  assert(await qualityLabel.innerText() === '异常' && await ui.locator('#runtime-detail-quality-grade').innerText() === '异常',
+    'account health uses the latest completed period while the current period is incomplete');
+  const setQuality = async (cache, ttft, grade, gradeCache) => {
+    await page.evaluate(({ cache, ttft, grade, gradeCache }) => {
+      const now = Date.now();
+      Object.assign(window.mock.snapshot.accounts[0], {
+        quality_excellent_requests: grade === 'healthy' ? 20 : 0,
+        quality_good_requests: grade === 'good' ? 20 : 0,
+        quality_fair_requests: grade === 'fair' ? 20 : 0,
+        quality_abnormal_requests: grade === 'abnormal' ? 20 : 0,
+        quality_unknown_requests: grade === 'pending' ? 1 : 0,
+        quality_qualified_requests: grade === 'pending' ? 0 : 20,
+        quality_grade: grade,
+        quality_grade_cache_ratio: gradeCache,
+      });
+      window.mock.snapshot.accounts[0].quality_sampling.history = [window.qualityWindow(
+        new Date(now - 60000).toISOString(), {
+          window_start: new Date(now - 150000).toISOString(),
+          recorded_at: new Date(now - 55000).toISOString(),
+          cache_ratio: cache,
+          average_first_token_ms: ttft,
+        })];
+    }, { cache, ttft, grade, gradeCache });
+    const qualityStamp = await stampStatus();
+    await poll();
+    await waitForStatus(qualityStamp);
+  };
+  await setQuality(.925, 8000, 'healthy', .925);
+  assert(await qualityLabel.innerText() === '优秀', 'the top grade uses the configured inclusive cache and TTFT thresholds');
+  await setQuality(.9, 12000, 'good', .9);
+  assert(await qualityLabel.innerText() === '良好', 'fallback uses the configured cutoff rather than the old hardcoded cutoff');
+  await setQuality(.85, 18001, 'fair', .85);
+  assert(await qualityLabel.innerText() === '一般', 'a TTFT one millisecond over the good limit falls to fair');
+  await setQuality(.799, 1000, 'abnormal', .799);
+  assert(await qualityLabel.innerText() === '异常', 'cache below 80 percent is abnormal');
+  await setQuality(1, 18000, 'good', 1);
+  assert(await qualityLabel.innerText() === '良好', 'full cache with exactly the configured 18-second TTFT limit is good');
+  await setQuality(1, 18000, 'pending');
+  assert(await qualityLabel.innerText() === '待评估', 'an authoritative runtime pending grade overrides fallback metrics');
+  await setQuality(1, 18000, 'fair', .81);
+  assert(await qualityLabel.innerText() === '一般' && await ui.locator('#runtime-detail-quality-grade').innerText() === '一般' &&
+    (await ui.locator('#runtime-detail-quality-basis').innerText()).includes('81.0%'),
+    'monitor and detail use an authoritative runtime grade');
   assert((await ui.locator('#runtime-quality-scan-limit').innerText()).includes('部分窗口可能未列出') &&
     await ui.locator('#runtime-quality-scan-limit').isVisible(), 'bounded quality scan warns that some windows may be omitted');
   await page.evaluate(() => {
@@ -677,16 +772,17 @@
     await ui.locator('#overview-callable').innerText() === '2', 'trial and lower fallback are both shown as callable');
   await monitorButton('2081').click();
   assert((await detail('recovery')).includes('原组配置优先级 8') && (await detail('recovery')).includes('较低兜底组保持开启') &&
-    (await detail('quality-windows')).includes('健康 1 / 2') && await detail('recovery-start') !== '—' && await detail('recovery-deadline') !== '—',
-    'trial shows original priority, start/deadline and live healthy-window progress');
+    (await detail('quality-windows')).includes('恢复需 1 个完整非异常窗口') && await detail('recovery-start') !== '—' &&
+    await ui.locator('#runtime-detail-recovery-deadline').count() === 0,
+    'trial shows original priority, start time and live healthy-window progress');
   await ui.locator('[data-close-runtime]').last().click();
   await monitorButton('2084').getByText('临时异常 · 退避重试').waitFor();
   assert((await monitorButton('2084').locator('.monitor-retry-countdown').innerText()).startsWith('重试剩余 '), 'always-on temporary recovery also shows its countdown in the status column');
   await monitorButton('2084').click();
-  assert(await detail('group') === '常开组 · 独立并行' && await detail('priority') === '当前 5 · 配置 5' &&
-    await detail('quality-windows') === '常开组不执行质量规则' && await completedWindows.count() === 1 &&
-    (await completedWindows.first().innerText()).includes('常开组仅观察') &&
-    (await completedWindows.first().innerText()).includes('采样 20 · 均值 16 · ≥48K') &&
+  assert(await detail('group') === '常用组 · 独立并行' && await detail('priority') === '当前 5 · 配置 5' &&
+    await detail('quality-windows') === '常用组不执行质量规则' && await completedWindows.count() === 1 &&
+    (await completedWindows.first().innerText()).includes('常用组仅观察') &&
+    (await completedWindows.first().innerText()).includes('采样 20 · 均值 20 · ≥48K') &&
     (await completedWindows.first().innerText()).includes('always-fixture · 流式 · 20 次有效') &&
     (await detail('next-retry')).includes('本次等待 5 分 20 秒') && await detail('error-requests') === '宿主暂不提供，不能统计502',
     'always-on temporary faults show actual retry base, observational history, no quality enforcement or false zero errors');
@@ -712,10 +808,20 @@
       });
     })), `compact exception columns fit inside the list at ${width}`);
     assert(await inner.evaluate(() => {
+      if (document.documentElement.clientWidth <= 780) {
+        return [...document.querySelectorAll('#monitor-group-list .monitor-window-row')].every((row) =>
+          getComputedStyle(row).display === 'grid' && row.cells.length === 7 &&
+          [...row.cells].every((cell) => cell.getBoundingClientRect().right <= row.getBoundingClientRect().right + 1));
+      }
       const headers = [...document.querySelectorAll('#monitor-group-list .monitor-table thead tr')].map((row) => [...row.children].map((cell) => cell.getBoundingClientRect().left));
       return headers.length > 1 && headers.every((cells) => cells.length === 7 && cells.every((left, index) => Math.abs(left - headers[0][index]) < 1));
-    }), `normal and unavailable lists use identical column positions at ${width}`);
+    }), `normal and unavailable lists use the same layout at ${width}`);
     assert(await inner.evaluate(() => [...document.querySelectorAll('#monitor-group-list .monitor-table')].every((table) => {
+      if (document.documentElement.clientWidth <= 780) {
+        const card = table.querySelector('.monitor-window-row');
+        return card && [...table.querySelectorAll('.monitor-status')].every((button) =>
+          button.scrollWidth <= button.clientWidth + 1 && button.getBoundingClientRect().right <= card.getBoundingClientRect().right + 1);
+      }
       const header = table.querySelector('th:last-child');
       return header.getBoundingClientRect().width >= 190 && [...table.querySelectorAll('.monitor-status')].every((button) => {
         const label = button.querySelector('.monitor-status-label');
@@ -810,6 +916,13 @@
         return child.left >= box.left && child.right <= box.right;
       });
     })), `group header and collapse control stay inside their own card at ${width}`);
+    assert(await inner.evaluate(() => [...document.querySelectorAll('.quality-grade-rule-row')].every((row) => {
+      const box = row.getBoundingClientRect();
+      return [...row.querySelectorAll('input')].every((input) => {
+        const field = input.getBoundingClientRect();
+        return field.left >= box.left && field.right <= box.right && field.width >= 50;
+      });
+    })), `shared grade inputs fit at ${width}`);
     assert(await inner.evaluate(() => [...document.querySelectorAll('.account-row')].every((row) => {
       const box = row.getBoundingClientRect();
       return [...row.querySelectorAll('.account-actions, .row-schedule, .row-edit, .row-remove')].every((node) => {
@@ -827,18 +940,25 @@
   await excellentThreshold.fill('71000');
   await field('excellent', 'priority').fill('71');
   await ui.locator('#platform-select').selectOption('openai');
-  await field('good', 'cache-enabled').uncheck();
-  assert(await field('good', 'cache-enabled').evaluate((node) => node.closest('.check-line').classList.contains('rule-customized')), 'changed condition toggles are highlighted too');
+  await field('good', 'rate-enabled').uncheck();
+  assert(await field('good', 'rate-enabled').evaluate((node) => node.closest('.check-line').classList.contains('rule-customized')), 'changed condition toggles are highlighted too');
   await ui.locator('#reset-rules').click();
   assert(await field('always_on', 'priority').inputValue() === '5' && await field('always_on', 'retry-seconds').inputValue() === '300' &&
-    await field('excellent', 'priority').inputValue() === '6' && await field('excellent', 'cache-minimum').inputValue() === '80' &&
-    await field('excellent', 'ttft-maximum').inputValue() === '10000' && await field('excellent', 'confirmation-seconds').inputValue() === '180' &&
-    await field('excellent', 'recovery-seconds').inputValue() === '300' && await field('good', 'cache-enabled').isChecked() &&
+    await field('excellent', 'priority').inputValue() === '6' &&
+    await field('excellent', 'window-seconds').inputValue() === '1800' &&
+    await gradeCache('healthy').inputValue() === '90' && await gradeTTFT('good').inputValue() === '12' &&
+    await ui.locator('#quality-grade-fields .rule-customized').count() === 0 &&
+    await ui.locator('#instant-eviction-samples').inputValue() === '5' && await ui.locator('#instant-eviction-hits').inputValue() === '3' &&
+    await ui.locator('#instant-eviction-cache').inputValue() === '50' && await ui.locator('#instant-eviction-ttft').inputValue() === '60' &&
+    await field('good', 'rate-enabled').isChecked() &&
     (await tokenFields.evaluateAll((inputs) => inputs.map((input) => input.value))).every((value) => value === '40000') &&
     await ui.locator('[data-rule-group] .rule-customized').count() === 0, 'restore resets all current-platform group parameters and removes green highlights');
   assert(JSON.stringify(await saved()) === JSON.stringify(configBeforeReset), 'restoring defaults leaves the saved configuration intact until save');
+  assert((await gradeLegend.textContent()).includes('优秀：缓存 ≥92.5%'), 'restoring defaults does not change applied grades until save');
   await save(() => ui.locator('#save-rules').click());
   const configAfterReset = await saved();
+  assert(configAfterReset.rule.quality_grades.healthy.min_cache_ratio === .9 && configAfterReset.rule.quality_grades.good.max_first_token_ms === 12000 &&
+    (await gradeLegend.textContent()).includes('优秀：缓存 ≥90%'), 'saving restores the shared default policy and legend');
   assert(configAfterReset.platform_group_priorities.openai.excellent === 6 && configAfterReset.platform_group_rules.openai.excellent.cooldown_seconds === 300 &&
     configAfterReset.platform_group_rules.openai.excellent.min_input_tokens === 40000 && configAfterReset.platform_group_rules.openai.always_on.min_input_tokens === 40000 &&
     JSON.stringify(configAfterReset.platform_group_rules.anthropic) === JSON.stringify(configBeforeReset.platform_group_rules.anthropic) &&
@@ -854,6 +974,7 @@
   await field('excellent', 'retry-seconds').fill('300');
   assert(!await field('excellent', 'retry-seconds').evaluate((node) => node.classList.contains('rule-customized')), 'manually returning to a default also clears the green highlight');
   checks.push('current-platform restore, unsaved cross-platform draft isolation, and customized token thresholds');
+  checks.push('shared quality grade bounds, ordering, save/reset, dynamic legend and runtime badges');
   checks.push('latest three completed windows, separate live progress, per-window exclusions, and session-bound history');
   await ui.locator('#view-rules').scrollIntoViewIfNeeded();
   checks.push('responsive layout and no JS errors');

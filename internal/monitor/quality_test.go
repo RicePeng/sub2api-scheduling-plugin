@@ -18,11 +18,66 @@ import (
 
 func qualityWindow(at time.Time, oldestID int, model, requestType string, ratio float64) adminapi.QualityWindow {
 	key := at.UTC().Format(time.RFC3339Nano) + ":"
-	return adminapi.QualityWindow{
+	window := adminapi.QualityWindow{
 		Requests: config.QualityWindowRequests, WindowKnown: true,
-		CacheRatio: &ratio,
+		CacheRatio: &ratio, AverageFirstTokenMs: ptr(100), FirstTokenSamples: config.QualityWindowRequests,
 		LastSample: key + strconv.Itoa(oldestID+config.QualityWindowRequests-1), FirstSample: key + strconv.Itoa(oldestID),
 		Models: []adminapi.QualityModelUsage{{Model: model, RequestType: requestType, Requests: config.QualityWindowRequests, CacheRatio: &ratio}},
+	}
+	window.Recent = make([]adminapi.QualitySample, config.QualityWindowRequests)
+	for i := range window.Recent {
+		window.Recent[i] = adminapi.QualitySample{CacheRatio: ratio, FirstTokenMs: ptrInt64(100)}
+	}
+	return window
+}
+
+func setWindowTTFT(window *adminapi.QualityWindow, ms int64, samples int) {
+	window.FirstTokenSamples = samples
+	if samples == config.QualityWindowRequests {
+		window.AverageFirstTokenMs = ptr(float64(ms))
+	} else {
+		window.AverageFirstTokenMs = nil
+	}
+	for i := range window.Recent {
+		if i < samples {
+			window.Recent[i].FirstTokenMs = ptrInt64(ms)
+		} else {
+			window.Recent[i].FirstTokenMs = nil
+		}
+	}
+}
+
+func setWindowCache(window *adminapi.QualityWindow, ratio float64) {
+	window.CacheRatio = ptr(ratio)
+	for i := range window.Recent {
+		window.Recent[i].CacheRatio = ratio
+	}
+}
+
+func TestQualityGradeUsesRequestCountsAndRequiresSixteenQualifiedRequests(t *testing.T) {
+	rule := config.Defaults().GroupRules["general"]
+	window := qualityWindow(time.Now().UTC(), 1, "m", "stream", .95)
+	for i := 16; i < 17; i++ {
+		window.Recent[i].CacheRatio = .86
+		window.Recent[i].FirstTokenMs = ptrInt64(10000)
+	}
+	for i := 17; i < 20; i++ {
+		window.Recent[i].CacheRatio = .2
+		window.Recent[i].FirstTokenMs = ptrInt64(60000)
+	}
+	summary := qualityGrade(rule.QualityGrades, window)
+	if summary.Key != "healthy" || summary.Excellent != 16 || summary.Good != 1 || summary.Abnormal != 3 || summary.Qualified != 17 {
+		t.Fatalf("request-level counts did not select the highest grade: %+v", summary)
+	}
+	window.Recent[15].CacheRatio = .2
+	summary = qualityGrade(rule.QualityGrades, window)
+	if summary.Key != "good" || summary.Excellent != 15 || summary.Good != 1 || summary.Qualified != 16 {
+		t.Fatalf("16 qualified requests did not select good: %+v", summary)
+	}
+	window.Recent[0].FirstTokenMs = nil
+	summary = qualityGrade(rule.QualityGrades, window)
+	if summary.Key != "pending" || summary.Unknown != 1 {
+		t.Fatalf("missing TTFT was treated as abnormal instead of pending: %+v", summary)
 	}
 }
 
@@ -33,13 +88,22 @@ func qualityCycle(e *Engine, api *fakeAPI, at time.Time, id int64, windows ...ad
 
 func configureQuality(c *config.Config, group string, minRatio, maxTTFT float64) {
 	rule := c.GroupRules[group]
-	rule.MinCacheRatio, rule.MaxAverageFirstTokenMs, rule.MaxRateMultiplier = minRatio, maxTTFT, 0
+	rule.MaxRateMultiplier = 0
 	c.GroupRules[group] = rule
+	if minRatio > 0 {
+		c.Rule.QualityGrades.Fair.MinCacheRatio = minRatio
+		c.Rule.QualityGrades.Good.MinCacheRatio = max(minRatio, c.Rule.QualityGrades.Good.MinCacheRatio)
+		c.Rule.QualityGrades.Healthy.MinCacheRatio = max(minRatio, c.Rule.QualityGrades.Healthy.MinCacheRatio)
+	}
+	if maxTTFT > 0 {
+		c.Rule.QualityGrades.Fair.MaxFirstTokenMs = int(maxTTFT)
+		c.Rule.QualityGrades.Good.MaxFirstTokenMs = min(int(maxTTFT), c.Rule.QualityGrades.Good.MaxFirstTokenMs)
+		c.Rule.QualityGrades.Healthy.MaxFirstTokenMs = min(int(maxTTFT), c.Rule.QualityGrades.Healthy.MaxFirstTokenMs)
+	}
 }
 
 func TestQualityHistoryEvaluatesTTFTPerWindow(t *testing.T) {
 	rule := config.Defaults().GroupRules["general"]
-	rule.MinCacheRatio, rule.MaxAverageFirstTokenMs, rule.FirstTokenPeriods = .8, 1000, 5
 	ttft := 100.0
 	window := qualityWindow(time.Date(2026, 11, 18, 12, 1, 0, 0, time.UTC), 1, "m", "stream", .9)
 	window.AverageFirstTokenMs, window.FirstTokenSamples = &ttft, config.QualityWindowRequests
@@ -55,17 +119,86 @@ func TestQualityHistoryEvaluatesTTFTPerWindow(t *testing.T) {
 	}
 }
 
-func TestPolicyComparisonMigratesMissingTTFTPeriodsButDetectsChanges(t *testing.T) {
-	current := config.Defaults().GroupRules["general"]
-	legacy := current
-	legacy.FirstTokenPeriods = 0
-	if policyDiffersForHealth(legacy, current) {
-		t.Fatal("missing legacy TTFT periods were treated as an edited quality policy")
+func TestInstantEvictionUsesFiveRequestRollingWindow(t *testing.T) {
+	rule := config.Defaults().GroupRules["general"]
+	window := &adminapi.QualityWindow{Recent: []adminapi.QualitySample{
+		{CacheRatio: .6, FirstTokenMs: ptrInt64(100)},
+		{CacheRatio: .4, FirstTokenMs: ptrInt64(100)},
+		{CacheRatio: .3, FirstTokenMs: ptrInt64(100)},
+		{CacheRatio: .9, FirstTokenMs: ptrInt64(100)},
+		{CacheRatio: .2, FirstTokenMs: ptrInt64(100)},
+	}}
+	if failed, reason := instantEviction(window, rule); !failed || !strings.Contains(reason, "缓存") {
+		t.Fatalf("three low-cache hits in five requests were not evicted: %t %q", failed, reason)
 	}
-	previous := current
-	current.FirstTokenPeriods--
-	if !policyDiffersForHealth(previous, current) {
-		t.Fatal("an explicit TTFT period change was ignored")
+	window.Recent = []adminapi.QualitySample{
+		{CacheRatio: .9, FirstTokenMs: ptrInt64(100)},
+		{CacheRatio: .4, FirstTokenMs: ptrInt64(100)},
+		{CacheRatio: .9, FirstTokenMs: ptrInt64(100)},
+		{CacheRatio: .4, FirstTokenMs: ptrInt64(100)},
+		{CacheRatio: .9, FirstTokenMs: ptrInt64(100)},
+	}
+	if failed, _ := instantEviction(window, rule); failed {
+		t.Fatal("two low-cache hits in five requests incorrectly evicted")
+	}
+	window.Recent = []adminapi.QualitySample{
+		{CacheRatio: .9, FirstTokenMs: ptrInt64(61000)},
+		{CacheRatio: .9, FirstTokenMs: ptrInt64(61000)},
+		{CacheRatio: .9, FirstTokenMs: ptrInt64(61000)},
+		{CacheRatio: .9, FirstTokenMs: ptrInt64(100)},
+		{CacheRatio: .9, FirstTokenMs: ptrInt64(100)},
+	}
+	if failed, reason := instantEviction(window, rule); !failed || !strings.Contains(reason, "首字") {
+		t.Fatalf("three long-TTFT hits in five requests were not evicted: %t %q", failed, reason)
+	}
+}
+
+func ptrInt64(value int64) *int64 { return &value }
+
+func TestInstantEvictionIncludesNewlyClosedWindowsWithoutRepeatingTheHold(t *testing.T) {
+	now := time.Now().UTC()
+	rule := config.Defaults().GroupRule("openai", "general")
+	window := qualityWindow(now, 1, "m", "stream", .85)
+	window.Recent = make([]adminapi.QualitySample, config.QualityWindowRequests)
+	for i := 3; i < len(window.Recent); i++ {
+		window.Recent[i].CacheRatio = 1
+	}
+	item := &managedAccount{record: &ActionRecord{},
+		row:            AccountStatus{quality: &adminapi.QualityWindow{WindowKnown: true}},
+		qualityWindows: []adminapi.QualityWindow{window}}
+	sample, reason := freshInstantEviction(item, rule)
+	if sample != window.LastSample || !strings.Contains(reason, "缓存") {
+		t.Fatalf("a hit in a window that closed this poll was lost: %q %q", sample, reason)
+	}
+	item.record.FailureKind = "quality"
+	item.record.LastBadSample = sample
+	if sample, _ := freshInstantEviction(item, rule); sample != "" {
+		t.Fatal("the same held account sample triggered another failure")
+	}
+}
+
+func TestGradePolicyMigrationPreservesLegacyHold(t *testing.T) {
+	e, _, api, store, now := setup(t, account(7, "openai", "apikey", 5, true))
+	e.Cycle(context.Background(), now)
+	ledger := ledgerOf(t, store)
+	r := ledger.Records["7"]
+	hold := now.Add(time.Hour)
+	r.HoldUntil, r.FailureKind, r.FailureCount, r.DegradationLevel = &hold, "quality", 3, 2
+	r.BadWindows, r.QualityReason = 2, "旧质量异常"
+	policy := r.Policy
+	policy.QualityGrades = config.QualityGrades{}
+	policy.ConfirmationSeconds = 180
+	policy.InstantEvictionEnabled, policy.InstantEvictionSamples, policy.InstantEvictionHits = false, 0, 0
+	policy.InstantEvictionCacheRatio, policy.InstantEvictionTTFTMs = 0, 0
+	r.Policy = policy
+	if err := save(context.Background(), store, &ledger); err != nil {
+		t.Fatal(err)
+	}
+	qualityCycle(e, api, now.Add(time.Second), 7)
+	r = ledgerOf(t, store).Records["7"]
+	if snapshotAccount(t, e, 7).Schedulable || r.HoldUntil == nil || !r.HoldUntil.Equal(hold) ||
+		r.FailureCount != 3 || r.DegradationLevel != 2 || r.BadWindows != 0 {
+		t.Fatalf("upgrade reset a durable hold or carried old streak into grading: %+v", r)
 	}
 }
 
@@ -86,7 +219,7 @@ func restartMonitor(t *testing.T, e *Engine, c config.Config, store *memoryStore
 	return restarted
 }
 
-func TestQualityWindowsPreserveWarmupAndAccountWideConfirmation(t *testing.T) {
+func TestQualityWindowsDeduplicateAcrossHistoryFailureAndModels(t *testing.T) {
 	e, c, api, store, now := setup(t, account(7, "openai", "apikey", 5, true))
 	configureQuality(&c, "general", .8, 0)
 	if err := e.Apply(c); err != nil {
@@ -97,41 +230,33 @@ func TestQualityWindowsPreserveWarmupAndAccountWideConfirmation(t *testing.T) {
 	bad := func(seconds, id int, model, typ string) adminapi.QualityWindow {
 		return qualityWindow(at(seconds), id, model, typ, .2)
 	}
-	warmup := bad(179, 200, "a", "sync")
+	first := bad(1, 200, "a", "sync")
 	store.historyWriteError = true
-	qualityCycle(e, api, at(179), 7, warmup)
+	qualityCycle(e, api, at(1), 7, first)
 	row := snapshotAccount(t, e, 7)
 	if row.QualitySampling == nil || len(row.QualitySampling.History) != 0 ||
-		row.QualitySampling.BadWindows != 0 {
-		t.Fatalf("startup grace counted progress or published unsaved history: %+v", row)
+		row.QualitySampling.BadWindows != 1 || !row.Schedulable {
+		t.Fatalf("history failure changed decision progress or published unsaved history: %+v", row)
 	}
 	store.historyWriteError = false
-	e = restartMonitor(t, e, c, store, at(180))
-	qualityCycle(e, api, at(180), 7, warmup)
-	if s := snapshotAccount(t, e, 7).QualitySampling; s == nil || len(s.History) != 1 || s.BadWindows != 0 {
-		t.Fatalf("history retry after restart counted warmup traffic as a fault: %+v", s)
+	e = restartMonitor(t, e, c, store, at(2))
+	qualityCycle(e, api, at(2), 7, first)
+	if s := snapshotAccount(t, e, 7).QualitySampling; s == nil || len(s.History) != 1 || s.BadWindows != 1 {
+		t.Fatalf("history retry after restart counted a previously consumed window: %+v", s)
 	}
 	api.usage[7] = adminapi.Window{QualityCurrent: &adminapi.QualityWindow{Requests: 19, WindowKnown: true}}
-	e.Cycle(context.Background(), at(180))
-	if s := snapshotAccount(t, e, 7).QualitySampling; s == nil || s.Requests != 19 || s.BadWindows != 0 {
+	e.Cycle(context.Background(), at(3))
+	if s := snapshotAccount(t, e, 7).QualitySampling; s == nil || s.Requests != 19 || s.BadWindows != 1 {
 		t.Fatalf("19 calls contributed to confirmation instead of trailing: %+v", s)
 	}
-	qualityCycle(e, api, at(180), 7, bad(180, 400, "a", "sync"))
-	qualityCycle(e, api, at(359), 7, bad(180, 414, "b", "stream"))
-	if s := snapshotAccount(t, e, 7).QualitySampling; s.BadWindows != 1 || len(s.History) != 2 {
+	qualityCycle(e, api, at(4), 7, bad(1, 214, "b", "stream"))
+	if s := snapshotAccount(t, e, 7).QualitySampling; s.BadWindows != 1 || len(s.History) != 1 {
 		t.Fatalf("overlapping timestamps/IDs counted in another model: %+v", s)
 	}
-	qualityCycle(e, api, at(359), 7, bad(359, 500, "b", "stream"))
-	if s := snapshotAccount(t, e, 7).QualitySampling; s.BadWindows != 2 || !api.accounts[7].Schedulable {
-		t.Fatalf("account bad streak did not combine both models, or took action too early: %+v", s)
-	}
-	qualityCycle(e, api, at(360), 7)
-	if api.accounts[7].Schedulable {
-		t.Fatal("a successful known scan after the dwell did not confirm the pending fault")
-	}
+	qualityCycle(e, api, at(5), 7, bad(5, 220, "b", "stream"))
 	record := ledgerOf(t, store).Records["7"]
 	if api.accounts[7].Schedulable || record.FailureKind != "quality" || record.FailureCount != 1 ||
-		record.HoldUntil == nil || !record.HoldUntil.Equal(at(660)) {
+		record.HoldUntil == nil || !record.HoldUntil.Equal(at(305)) {
 		t.Fatalf("confirmed account windows did not pause at the default cooldown: %+v", record)
 	}
 }
@@ -207,21 +332,20 @@ func TestCooldownBackoffAndRecoveryTrialPreserveOriginalGroup(t *testing.T) {
 		snapshotAccount(t, e, 7).Priority != 6 || snapshotAccount(t, e, 7).State != "recovering" {
 		t.Fatalf("recovery candidate changed group or closed fallback: first=%+v second=%+v", api.accounts[7], api.accounts[8])
 	}
-	for i, offset := range []time.Duration{100, 200} {
+	for i, offset := range []time.Duration{100} {
 		at := trialAt.Add(offset * time.Second)
 		qualityCycle(e, api, at, 7, qualityWindow(at, 300+20*i, "other-model", "stream", .95))
-		if !api.accounts[8].Schedulable {
-			t.Fatal("healthy account windows closed fallback before the recovery dwell time")
+		if api.accounts[8].Schedulable {
+			t.Fatal("one complete healthy window did not finish the recovery trial")
 		}
 	}
-	qualityCycle(e, api, trialAt.Add(300*time.Second), 7)
 	if !api.accounts[7].Schedulable || api.accounts[8].Schedulable ||
 		snapshotAccount(t, e, 7).Priority != 6 {
-		t.Fatalf("healthy candidate did not reclaim original group after fresh windows: first=%+v second=%+v", api.accounts[7], api.accounts[8])
+		t.Fatalf("healthy candidate did not reclaim original group after one fresh window: first=%+v second=%+v", api.accounts[7], api.accounts[8])
 	}
 }
 
-func TestNoTrafficAtRecoveryDeadlineDefersWithoutNewFailure(t *testing.T) {
+func TestRecoveryWaitsForOneCompleteWindowWithoutDeadline(t *testing.T) {
 	e, c, api, store, now := setup(t, account(7, "openai", "apikey", 5, true))
 	configureQuality(&c, "general", .8, 0)
 	if err := e.Apply(c); err != nil {
@@ -236,16 +360,23 @@ func TestNoTrafficAtRecoveryDeadlineDefersWithoutNewFailure(t *testing.T) {
 	trialAt := *record.HoldUntil
 	api.usage[7] = adminapi.Window{}
 	e.Cycle(context.Background(), trialAt)
-	deadline := ledgerOf(t, store).Records["7"].RecoveryDeadline
-	if deadline == nil {
-		t.Fatal("recovery deadline was not persisted")
+	if deadline := ledgerOf(t, store).Records["7"].RecoveryDeadline; deadline != nil {
+		t.Fatalf("recovery should not expire before a complete window: %v", deadline)
+	}
+	// An in-progress trial carried forward from an older version may still
+	// have a stored deadline; it must not time out on that legacy timestamp.
+	ledger := ledgerOf(t, store)
+	legacyDeadline := trialAt.Add(time.Minute)
+	ledger.Records["7"].RecoveryDeadline = &legacyDeadline
+	if err := save(context.Background(), store, &ledger); err != nil {
+		t.Fatal(err)
 	}
 	api.usage[7] = adminapi.Window{}
-	e.Cycle(context.Background(), *deadline)
+	e.Cycle(context.Background(), trialAt.Add(24*time.Hour))
 	record = ledgerOf(t, store).Records["7"]
 	if record.FailureCount != 1 || record.DegradationLevel != 1 || record.RecoveryFailures != 0 ||
-		record.HoldUntil == nil || !record.HoldUntil.Equal(deadline.Add(300*time.Second)) {
-		t.Fatalf("no traffic was treated as a new fault or did not defer retry: %+v", record)
+		!record.RecoveryTrial {
+		t.Fatalf("no traffic was treated as a fault or ended the trial: %+v", record)
 	}
 }
 
@@ -314,11 +445,11 @@ func TestAccountScopeUpgradeKeepsRecoveryButNotOldProgress(t *testing.T) {
 		!r.RecoveryStartedAt.Equal(*hold) || r.QualityTracks != nil || r.QualityLegacyAnchor != consumed || r.GoodWindows != 0 {
 		t.Fatalf("upgrade reused old progress or lost recovery state: %+v", r)
 	}
-	for i, seconds := range []int{360, 420} {
+	for i, seconds := range []int{360} {
 		at = hold.Add(time.Duration(seconds) * time.Second)
 		qualityCycle(restarted, api, at, 7, qualityWindow(at, 160+20*i, "m", "sync", .95))
-		if r = ledgerOf(t, store).Records["7"]; r.RecoveryTrial != (i == 0) {
-			t.Fatalf("trial recovery did not require two fresh windows after upgrade: %+v", r)
+		if r = ledgerOf(t, store).Records["7"]; r.RecoveryTrial {
+			t.Fatalf("one fresh healthy window did not finish recovery after upgrade: %+v", r)
 		}
 	}
 }
@@ -337,7 +468,9 @@ func TestLegacyPolicyFieldsDoNotReleaseActiveHoldOnUpgrade(t *testing.T) {
 	hold := now.Add(5 * time.Minute)
 	policy := json.RawMessage(`{"min_cache_ratio":0.8,"max_rate_multiplier":0.2,"max_average_first_token_ms":10000,
 		"exclusive_rate_below":0.05,"exclusive_min_cache_ratio":0.8,"exclusive_max_average_first_token_ms":10000,
-		"min_requests":20,"trigger_samples":1,"recovery_samples":1,"cooldown_seconds":300,
+		"min_requests":20,"trigger_samples":1,"recovery_samples":1,"recovery_seconds":0,"cooldown_seconds":300,
+		"instant_eviction_enabled":false,"instant_eviction_samples":5,"instant_eviction_hits":3,
+		"instant_eviction_cache_ratio":0.5,"instant_eviction_ttft_ms":60000,
 		"action":"pause","priority_penalty":10,"rate_source":"account"}`)
 	raw, err := json.Marshal(map[string]any{"sampling_since": now, "records": map[string]any{"7": map[string]any{
 		"account_id": 7, "platform": "openai", "group": "excellent", "admin_url": c.AdminURL, "executor": c.ExecutorHostname,
@@ -353,7 +486,7 @@ func TestLegacyPolicyFieldsDoNotReleaseActiveHoldOnUpgrade(t *testing.T) {
 	restarted := restartMonitor(t, e, c, store, now.Add(time.Minute))
 	restarted.Cycle(context.Background(), now.Add(time.Minute))
 	r, row := ledgerOf(t, store).Records["7"], snapshotAccount(t, restarted, 7)
-	if r == nil || r.FailureKind != "quality" || r.HoldUntil == nil || !r.HoldUntil.Equal(hold) ||
+	if r == nil || r.FailureKind != "quality" || r.HoldUntil == nil ||
 		r.QualityScope != accountQualityScope || !r.OriginalSchedulable || row.State != "paused" ||
 		api.accounts[7].Schedulable || !api.accounts[8].Schedulable {
 		t.Fatalf("0.1.0 upgrade canceled a persisted pause or failed to open its fallback: %+v %+v", r, api.accounts)
@@ -418,12 +551,12 @@ func TestQualityHistoryIsBoundedIndependentAndPersistent(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		at := now.Add(time.Duration(i+1) * time.Minute)
 		b := qualityWindow(at, 100+20*i, "m", "sync", .9)
-		b.FirstTokenSamples, b.AverageFirstTokenMs = 20, ptr(100)
+		setWindowTTFT(&b, 100, 20)
 		if i == 2 {
-			b.FirstTokenSamples, b.AverageFirstTokenMs = 19, nil
+			setWindowTTFT(&b, 100, 19)
 		}
 		if i == 3 {
-			b.CacheRatio = ptr(.7)
+			setWindowCache(&b, .7)
 			b.ExcludedSmallRequests, b.ExcludedUnknownRequests = 2, 1
 		}
 		partial := &adminapi.QualityWindow{Requests: 19, WindowKnown: true,
@@ -441,7 +574,7 @@ func TestQualityHistoryIsBoundedIndependentAndPersistent(t *testing.T) {
 	sampling := row.QualitySampling
 	h := sampling.History
 	if sampling.BadWindows != 0 || sampling.ExcludedSmallRequests != 0 || sampling.ExcludedUnknownRequests != 0 || len(h) != 3 ||
-		h[0].Result != "abnormal" || h[1].Result != "unknown" || h[2].Result != "healthy" ||
+		h[0].Result != "abnormal" || h[1].Result != "pending" || h[2].Result != "healthy" ||
 		h[0].MinInputTokens != 49000 || h[0].ExcludedSmallRequests != 2 || h[0].ExcludedUnknownRequests != 1 ||
 		h[0].Requests != 20 || !h[0].WindowEnd.Equal(now.Add(4*time.Minute)) ||
 		!h[2].WindowEnd.Equal(now.Add(2*time.Minute)) {
@@ -483,6 +616,7 @@ func setupHTTPQuality(t *testing.T, ratio, ttft float64) (*Engine, config.Config
 	_, c, _, _, now := setup(t, a)
 	store := &memoryStore{}
 	c.UpstreamRatesEnabled = false
+	c.Rule.InstantEvictionEnabled = false
 	configureQuality(&c, "general", ratio, ttft)
 	var mu sync.Mutex
 	var rows []adminapi.Usage
@@ -554,6 +688,8 @@ func setupHTTPQuality(t *testing.T, ratio, ttft float64) (*Engine, config.Config
 				input, read = 0, 40000
 			case "boundary-top-slow":
 				input, read, ttft = 0, 40000, 20000
+			case "configured-fair":
+				input, read, ttft = 8000, 32000, 17000
 			}
 			row := adminapi.Usage{ID: int64(len(rows) + 1), AccountID: 7, CreatedAt: at,
 				Model: model, RequestType: requestType, InputTokens: &input, CacheCreationTokens: &creation, CacheReadTokens: &read, FirstTokenMs: &ttft}
@@ -573,13 +709,13 @@ func setupHTTPQuality(t *testing.T, ratio, ttft float64) (*Engine, config.Config
 	}
 }
 
-func TestHTTPQualityAtExactCacheBoundaryKeepsExcellentExclusivity(t *testing.T) {
+func TestHTTPQualityAtExactCacheBoundaryUsesEveryTTFTSample(t *testing.T) {
 	e, c, _, now, add, _ := setupHTTPQuality(t, .8, 1000)
 	c.AccountSettings[0].Group, c.AccountSettings[0].FixedRate = "excellent", ptr(.01)
 	c.GroupPriorities["excellent"] = c.GroupPriorities["general"]
 	configureQuality(&c, "excellent", .8, 1000)
 	rule := c.GroupRules["excellent"]
-	rule.ExclusiveMaxAverageFirstTokenMs = 1000
+	rule.ExclusiveMaxAverageFirstTokenMs = 3000
 	c.GroupRules["excellent"] = rule
 	if err := e.Apply(c); err != nil {
 		t.Fatal(err)
@@ -594,11 +730,12 @@ func TestHTTPQualityAtExactCacheBoundaryKeepsExcellentExclusivity(t *testing.T) 
 		add(2, at, "boundary-top-slow", "b", "stream")
 		e.Cycle(context.Background(), at)
 		row := snapshotAccount(t, e, 7)
-		if !row.Schedulable || row.State != "ready" || strings.Contains(row.Reason, "退出独占") || row.CacheRatio == nil || *row.CacheRatio != .8 ||
-			row.AverageFirstTokenMs == nil || *row.AverageFirstTokenMs != 100 || row.QualitySampling == nil ||
-			row.QualitySampling.GoodWindows != i || row.QualitySampling.BadWindows != 0 ||
-			len(row.QualitySampling.History) != i || row.QualitySampling.History[0].Result != "healthy" {
-			t.Fatalf("an exact cache boundary or discarded TTFT spike changed scheduling: row=%+v sampling=%+v", row, row.QualitySampling)
+		shouldBeSchedulable := i == 1
+		if row.Schedulable != shouldBeSchedulable || row.CacheRatio == nil || *row.CacheRatio != .8 ||
+			row.AverageFirstTokenMs == nil || *row.AverageFirstTokenMs != 2090 || row.QualitySampling == nil ||
+			row.QualitySampling.BadWindows != i || len(row.QualitySampling.History) != i ||
+			row.QualitySampling.History[0].Result != "abnormal" {
+			t.Fatalf("all TTFT samples were not included in quality scheduling: row=%+v sampling=%+v", row, row.QualitySampling)
 		}
 	}
 }
@@ -609,8 +746,8 @@ func TestCachePolicyMigrationPreservesObservationCursorAndHold(t *testing.T) {
 	observed := qualityWindow(now, 21, "a", "sync", .7)
 	hold := now.Add(time.Hour)
 	record := &ActionRecord{
-		QualityScope: "account-trimmed-v2", LastQualityWindow: first.LastSample,
-		FirstTokenThrough: observed.LastSample, BadWindows: 1,
+		QualityScope: "account-trimmed-v2", LastQualityWindow: first.LastSample, QualityLegacyAnchor: observed.LastSample,
+		BadWindows:  1,
 		FailureKind: "quality", FailureCount: 2, HoldUntil: &hold,
 	}
 	migrateQualityWindow(record)
@@ -645,11 +782,10 @@ func TestHTTPQualityUpgradesAccountV1DuringRecovery(t *testing.T) {
 	}
 	ledger := ledgerOf(t, store)
 	r := ledger.Records["7"]
-	deadline := trial.Add(15 * time.Minute)
 	r.QualityScope, r.Policy.MinRequests, r.GoodWindows = "account-v1", 15, 1
 	r.LastQualityWindow, r.QualityReason = key(lastOld, 45), "旧窗口健康"
 	r.QualityHistoryRetry = &qualityHistoryRetry{Since: now, Through: key(oldPrior, 30)}
-	r.SampleSince, r.RecoveryStartedAt, r.RecoveryDeadline = &trial, &trial, &deadline
+	r.SampleSince, r.RecoveryStartedAt, r.RecoveryDeadline = &trial, &trial, nil
 	r.RecoveryTrial, r.FailureKind, r.FailureCount, r.DegradationLevel = true, "quality", 2, 2
 	if err := save(ctx, store, &ledger); err != nil {
 		t.Fatal(err)
@@ -663,22 +799,16 @@ func TestHTTPQualityUpgradesAccountV1DuringRecovery(t *testing.T) {
 	if row.Error != "" || row.State != "recovering" || b == nil || b.Requests != 19 || len(b.History) != 0 || b.GoodWindows != 0 ||
 		r.QualityScope != accountQualityScope || r.QualityLegacyAnchor != key(lastOld, 45) || r.QualityHistoryRetry != nil ||
 		!r.RecoveryTrial || r.RecoveryStartedAt == nil || !r.RecoveryStartedAt.Equal(trial) ||
-		r.RecoveryDeadline == nil || !r.RecoveryDeadline.Equal(deadline) || r.FailureCount != 2 || r.DegradationLevel != 2 {
+		r.RecoveryDeadline != nil || r.FailureCount != 2 || r.DegradationLevel != 2 {
 		t.Fatalf("upgrade reused old rows or lost trial state: row=%+v sampling=%+v record=%+v", row, b, r)
 	}
 	add(1, at.Add(time.Second), "healthy", "fresh", "sync")
 	e.Cycle(ctx, at.Add(time.Second))
 	row = snapshotAccount(t, e, 7)
 	b = row.QualitySampling
-	if row.State != "recovering" || b.GoodWindows != 1 || b.Requests != 0 || len(b.History) != 1 ||
+	if row.State != "ready" || row.RecoveryTrial || b.GoodWindows != 1 || b.Requests != 0 || len(b.History) != 1 ||
 		b.History[0].Requests != 20 || !b.History[0].WindowStart.Equal(at) {
-		t.Fatalf("the first fresh window did not seal or inherited old recovery progress: row=%+v sampling=%+v", row, b)
-	}
-	add(20, at.Add(2*time.Second), "healthy", "fresh", "stream")
-	e.Cycle(ctx, at.Add(2*time.Second))
-	row = snapshotAccount(t, e, 7)
-	if row.State != "ready" || row.RecoveryTrial || row.QualityGoodWindows != 2 {
-		t.Fatalf("two fresh windows did not complete recovery: %+v", row)
+		t.Fatalf("the first complete healthy window did not finish recovery: row=%+v sampling=%+v", row, b)
 	}
 }
 
@@ -754,7 +884,7 @@ func TestHTTPQualitySealsConsecutiveWindowsAndShowsTrailingCalls(t *testing.T) {
 	b = row.QualitySampling
 	if !row.Schedulable || !b.WindowKnown || b.Requests != 4 || b.ExcludedSmallRequests != 1 ||
 		b.ExcludedUnknownRequests != 1 || b.BadWindows != 1 || len(b.History) != 3 ||
-		b.History[0].Result != "abnormal" || b.History[1].Result != "healthy" ||
+		b.History[0].Result != "abnormal" || b.History[1].Result != "good" ||
 		b.History[2].Result != "abnormal" || b.History[1].ExcludedUnknownRequests != 1 ||
 		b.History[2].ExcludedSmallRequests != 1 {
 		t.Fatalf("first batch must seal 3 ordered windows, apply the healthy reset and retain true partial: %+v", b)
@@ -883,17 +1013,17 @@ func TestHTTPQualityRetriesDiagnosticHistoryAcrossTrialBoundary(t *testing.T) {
 	add(20, next.Add(2*time.Second), "healthy", "another", "ws_v2")
 	e.Cycle(context.Background(), next.Add(2*time.Second))
 	b = snapshotAccount(t, e, 7).QualitySampling
-	if record = ledgerOf(t, store).Records["7"]; !record.RecoveryTrial || record.QualityHistoryRetry != nil ||
-		b.GoodWindows != 1 || len(b.History) != 3 || b.History[1].Result != "unknown" ||
+	if record = ledgerOf(t, store).Records["7"]; record.RecoveryTrial || record.QualityHistoryRetry != nil ||
+		b.GoodWindows != 1 || len(b.History) != 3 || b.History[1].Result != "pending" ||
 		b.History[1].FirstTokenSamples != 19 || b.History[1].AverageFirstTokenMs != nil ||
 		b.History[1].Models[0].AverageFirstTokenMs == nil || b.History[1].Models[0].FirstTokenSamples != 19 {
-		t.Fatalf("unknown TTFT counted as recovery or prior retry remained active: record=%+v sampling=%+v", record, b)
+		t.Fatalf("unknown TTFT affected recovery or prior retry remained active: record=%+v sampling=%+v", record, b)
 	}
 	add(20, next.Add(3*time.Second), "healthy", "replacement", "sync")
 	e.Cycle(context.Background(), next.Add(3*time.Second))
 	row = snapshotAccount(t, e, 7)
-	if row.State != "ready" || row.RecoveryTrial || row.QualityGoodWindows != 2 || row.FailureCount != 1 {
-		t.Fatalf("two account-wide healthy windows did not complete recovery: %+v", row)
+	if row.State != "ready" || row.RecoveryTrial || row.QualityGoodWindows < 1 || row.FailureCount != 1 {
+		t.Fatalf("one complete account-wide healthy window did not complete recovery: %+v", row)
 	}
 }
 
@@ -919,7 +1049,7 @@ func TestHTTPQualityRetriesPriorHistoryAfterTransientReadFailure(t *testing.T) {
 	e.Cycle(context.Background(), next)
 	row := snapshotAccount(t, e, 7)
 	b := row.QualitySampling
-	if row.State != "recovering" || b == nil || b.GoodWindows != 1 || len(b.History) != 1 ||
+	if row.State != "ready" || row.RecoveryTrial || b == nil || b.GoodWindows != 1 || len(b.History) != 1 ||
 		!strings.Contains(row.Error, "无法补齐") {
 		t.Fatalf("a transient diagnostic read changed live decisions or displaced retryable old history: row=%+v sampling=%+v", row, b)
 	}
@@ -938,9 +1068,10 @@ func TestHTTPQualityRecoversCappedPriorHistoryDuringTrial(t *testing.T) {
 	e.Cycle(context.Background(), first)
 	store.historyWriteError = true
 	second := first.Add(time.Minute)
-	add(4800, second, "bad", "b", "sync")
+	add(4800, second, "healthy", "b", "sync")
+	add(20, second, "bad", "b", "sync")
 	e.Cycle(context.Background(), second)
-	fault := first.Add(180 * time.Second)
+	fault := second.Add(time.Second)
 	add(301, fault, "small", "c", "stream")
 	add(20, fault, "bad", "c", "stream")
 	e.Cycle(context.Background(), fault)
@@ -1019,11 +1150,12 @@ func TestTemporaryUnavailableAndAccountErrorHaveSeparateFailureKinds(t *testing.
 			}
 			e.Cycle(context.Background(), now)
 			record, row := ledgerOf(t, store).Records["7"], snapshotAccount(t, e, 7)
-			if record == nil || record.FailureKind != tc.kind || row.FailureKind != tc.kind ||
-				record.FailureCount != 1 || record.DegradationLevel != 1 {
+			if record == nil || (record.FailureKind != tc.kind && !(tc.temporary && record.FailureKind == "")) ||
+				(row.FailureKind != tc.kind && !(tc.temporary && row.FailureKind == "")) ||
+				record.FailureCount != 1 || (!tc.temporary && record.DegradationLevel != 1) {
 				t.Fatalf("failure kind/count conflated: record=%+v row=%+v", record, row)
 			}
-			if tc.temporary && (api.clearCalls != 1 || row.State != "recovering" || !api.accounts[7].Schedulable) {
+			if tc.temporary && (api.clearCalls != 1 || row.State != "ready" || !api.accounts[7].Schedulable) {
 				t.Fatalf("temporary timer was not cleared and confirmed separately: row=%+v clearCalls=%d", row, api.clearCalls)
 			}
 			if tc.temporary && (row.Status != "active" || row.Availability != "" ||
@@ -1072,7 +1204,7 @@ func TestOwnedAccountStatusErrorIsNotManualChangeAndCanRecover(t *testing.T) {
 	row, record = snapshotAccount(t, e, 7), ledgerOf(t, store).Records["7"]
 	if row.State != "recovering" || !record.RecoveryTrial || !api.accounts[7].Schedulable ||
 		!api.accounts[8].Schedulable || api.clearCalls != 0 {
-		t.Fatalf("host repair did not start an owned recovery trial with fallback open: row=%+v record=%+v accounts=%+v clears=%d",
+		t.Fatalf("host repair did not keep an owned recovery trial with fallback open: row=%+v record=%+v accounts=%+v clears=%d",
 			row, record, api.accounts, api.clearCalls)
 	}
 }

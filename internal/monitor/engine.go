@@ -30,67 +30,80 @@ type API interface {
 }
 
 type AccountStatus struct {
-	ID                      int64          `json:"id"`
-	Name                    string         `json:"name"`
-	Platform                string         `json:"platform"`
-	Type                    string         `json:"type"`
-	Group                   string         `json:"group"`
-	RateMode                string         `json:"rate_mode"`
-	FixedRate               *float64       `json:"fixed_rate"`
-	Status                  string         `json:"status"`
-	Schedulable             bool           `json:"schedulable"`
-	DesiredSchedulable      *bool          `json:"desired_schedulable"`
-	Priority                int            `json:"priority"`
-	AccountRate             *float64       `json:"account_rate"`
-	UpstreamRate            *float64       `json:"upstream_rate"`
-	EffectiveRate           *float64       `json:"effective_rate"`
-	Requests                int            `json:"requests"`
-	MinInputTokens          int64          `json:"min_input_tokens"`
-	ExcludedSmallRequests   int            `json:"excluded_small_requests"`
-	ExcludedUnknownRequests int            `json:"excluded_unknown_requests"`
-	InputTokens             int64          `json:"input_tokens"`
-	CacheCreationTokens     int64          `json:"cache_creation_tokens"`
-	CacheReadTokens         int64          `json:"cache_read_tokens"`
-	CacheRatio              *float64       `json:"cache_ratio"`
-	Complete                bool           `json:"complete"`
-	AverageFirstTokenMs     *float64       `json:"average_first_token_ms"`
-	FirstTokenPeriodAverage *float64       `json:"first_token_period_average_ms"`
-	FirstTokenPeriodSamples int            `json:"first_token_period_samples"`
-	FirstTokenSamples       int            `json:"first_token_samples"`
-	FirstTokenWindows       int            `json:"first_token_windows"`
-	FirstTokenPeriods       int            `json:"first_token_periods"`
-	FirstTokenLimitReached  bool           `json:"first_token_limit_reached,omitempty"`
-	RecoveryAt              *time.Time     `json:"recovery_at,omitempty"`
-	SampleKey               string         `json:"-"`
-	SampleEndKey            string         `json:"-"`
-	FirstTokenSampleKey     string         `json:"-"`
-	State                   string         `json:"state"`
-	StatusSince             *time.Time     `json:"status_since,omitempty"`
-	QualityBadWindows       int            `json:"quality_bad_windows"`
-	QualityGoodWindows      int            `json:"quality_good_windows"`
-	QualitySampling         *QualityStatus `json:"quality_sampling,omitempty"`
-	QualityScanLimitReached bool           `json:"quality_scan_limit_reached"`
-	FailureKind             string         `json:"failure_kind,omitempty"`
-	FailureCount            int            `json:"failure_count"`
-	TemporaryFailures       int            `json:"temporary_failures"`
-	RecoveryAttempts        int            `json:"recovery_attempts"`
-	RecoveryFailures        int            `json:"recovery_failures"`
-	LastFailureAt           *time.Time     `json:"last_failure_at,omitempty"`
-	LastRecoveryAttemptAt   *time.Time     `json:"last_recovery_attempt_at,omitempty"`
-	NextRetryAt             *time.Time     `json:"next_retry_at,omitempty"`
-	DegradationLevel        int            `json:"degradation_level"`
-	DegradedTo              string         `json:"degraded_to,omitempty"`
-	RecoveryTrial           bool           `json:"recovery_trial"`
-	RecoveryStartedAt       *time.Time     `json:"recovery_started_at,omitempty"`
-	RecoveryDeadline        *time.Time     `json:"recovery_deadline,omitempty"`
-	ErrorMetricsAvailable   bool           `json:"error_metrics_available"`
-	ErrorRequests           *int           `json:"error_requests,omitempty"`
-	ReadOK                  bool           `json:"read_ok"`
-	Availability            string         `json:"availability_reason,omitempty"`
-	Reason                  string         `json:"reason"`
-	Error                   string         `json:"error"`
-	UpdatedAt               time.Time      `json:"updated_at"`
-	quality                 *adminapi.QualityWindow
+	ID                       int64          `json:"id"`
+	Name                     string         `json:"name"`
+	Platform                 string         `json:"platform"`
+	Type                     string         `json:"type"`
+	BaseURL                  string         `json:"base_url,omitempty"`
+	Group                    string         `json:"group"`
+	Fallback                 bool           `json:"fallback"`
+	FallbackState            string         `json:"fallback_state,omitempty"`
+	FallbackAttempt          int            `json:"fallback_attempt"`
+	RateMode                 string         `json:"rate_mode"`
+	FixedRate                *float64       `json:"fixed_rate"`
+	Status                   string         `json:"status"`
+	Schedulable              bool           `json:"schedulable"`
+	DesiredSchedulable       *bool          `json:"desired_schedulable"`
+	Priority                 int            `json:"priority"`
+	AccountRate              *float64       `json:"account_rate"`
+	UpstreamRate             *float64       `json:"upstream_rate"`
+	EffectiveRate            *float64       `json:"effective_rate"`
+	Requests                 int            `json:"requests"`
+	MinInputTokens           int64          `json:"min_input_tokens"`
+	ExcludedSmallRequests    int            `json:"excluded_small_requests"`
+	ExcludedUnknownRequests  int            `json:"excluded_unknown_requests"`
+	InputTokens              int64          `json:"input_tokens"`
+	CacheCreationTokens      int64          `json:"cache_creation_tokens"`
+	CacheReadTokens          int64          `json:"cache_read_tokens"`
+	CacheRatio               *float64       `json:"cache_ratio"`
+	Complete                 bool           `json:"complete"`
+	AverageFirstTokenMs      *float64       `json:"average_first_token_ms"`
+	FirstTokenSamples        int            `json:"first_token_samples"`
+	QualityGrade             string         `json:"quality_grade,omitempty"`
+	QualityGradeCacheRatio   *float64       `json:"quality_grade_cache_ratio,omitempty"`
+	QualityExcellentRequests int            `json:"quality_excellent_requests"`
+	QualityGoodRequests      int            `json:"quality_good_requests"`
+	QualityFairRequests      int            `json:"quality_fair_requests"`
+	QualityAbnormalRequests  int            `json:"quality_abnormal_requests"`
+	QualityUnknownRequests   int            `json:"quality_unknown_requests"`
+	QualityQualifiedRequests int            `json:"quality_qualified_requests"`
+	FirstTokenLimitReached   bool           `json:"first_token_limit_reached,omitempty"`
+	RecoveryAt               *time.Time     `json:"recovery_at,omitempty"`
+	SampleKey                string         `json:"-"`
+	SampleEndKey             string         `json:"-"`
+	FirstTokenSampleKey      string         `json:"-"`
+	State                    string         `json:"state"`
+	StatusSince              *time.Time     `json:"status_since,omitempty"`
+	QualityBadWindows        int            `json:"quality_bad_windows"`
+	QualityGoodWindows       int            `json:"quality_good_windows"`
+	InstantEvictionWindow    int            `json:"instant_eviction_window"`
+	InstantEvictionHits      int            `json:"instant_eviction_hits"`
+	InstantEvictionCache     *float64       `json:"instant_eviction_cache_ratio,omitempty"`
+	InstantEvictionTTFTMs    int            `json:"instant_eviction_ttft_ms,omitempty"`
+	InstantEvictionTrigger   string         `json:"instant_eviction_trigger,omitempty"`
+	QualitySampling          *QualityStatus `json:"quality_sampling,omitempty"`
+	QualityScanLimitReached  bool           `json:"quality_scan_limit_reached"`
+	FailureKind              string         `json:"failure_kind,omitempty"`
+	FailureCount             int            `json:"failure_count"`
+	TemporaryFailures        int            `json:"temporary_failures"`
+	RecoveryAttempts         int            `json:"recovery_attempts"`
+	RecoveryFailures         int            `json:"recovery_failures"`
+	LastFailureAt            *time.Time     `json:"last_failure_at,omitempty"`
+	LastRecoveryAttemptAt    *time.Time     `json:"last_recovery_attempt_at,omitempty"`
+	NextRetryAt              *time.Time     `json:"next_retry_at,omitempty"`
+	DegradationLevel         int            `json:"degradation_level"`
+	DegradedTo               string         `json:"degraded_to,omitempty"`
+	RecoveryTrial            bool           `json:"recovery_trial"`
+	RecoveryStartedAt        *time.Time     `json:"recovery_started_at,omitempty"`
+	RecoveryDeadline         *time.Time     `json:"recovery_deadline,omitempty"`
+	ErrorMetricsAvailable    bool           `json:"error_metrics_available"`
+	ErrorRequests            *int           `json:"error_requests,omitempty"`
+	ReadOK                   bool           `json:"read_ok"`
+	Availability             string         `json:"availability_reason,omitempty"`
+	Reason                   string         `json:"reason"`
+	Error                    string         `json:"error"`
+	UpdatedAt                time.Time      `json:"updated_at"`
+	quality                  *adminapi.QualityWindow
 }
 
 type QualityStatus struct {
@@ -98,12 +111,20 @@ type QualityStatus struct {
 	FirstTokenSamples       int                          `json:"first_token_samples"`
 	CacheRatio              *float64                     `json:"cache_ratio"`
 	AverageFirstTokenMs     *float64                     `json:"average_first_token_ms"`
-	FirstTokenPeriodAverage *float64                     `json:"first_token_period_average_ms"`
-	FirstTokenPeriodSamples int                          `json:"first_token_period_samples"`
-	FirstTokenWindows       int                          `json:"first_token_windows"`
-	FirstTokenPeriods       int                          `json:"first_token_periods"`
+	QualityGrade            string                       `json:"quality_grade,omitempty"`
+	ExcellentRequests       int                          `json:"excellent_requests"`
+	GoodRequests            int                          `json:"good_requests"`
+	FairRequests            int                          `json:"fair_requests"`
+	AbnormalRequests        int                          `json:"abnormal_requests"`
+	UnknownRequests         int                          `json:"unknown_requests"`
+	QualifiedRequests       int                          `json:"qualified_requests"`
 	BadWindows              int                          `json:"bad_windows"`
 	GoodWindows             int                          `json:"good_windows"`
+	InstantWindow           int                          `json:"instant_window"`
+	InstantHits             int                          `json:"instant_hits"`
+	InstantCacheRatio       *float64                     `json:"instant_cache_ratio,omitempty"`
+	InstantTTFTMs           int                          `json:"instant_ttft_ms,omitempty"`
+	InstantTrigger          string                       `json:"instant_trigger,omitempty"`
 	LastEvaluatedAt         *time.Time                   `json:"last_evaluated_at,omitempty"`
 	Reason                  string                       `json:"reason"`
 	MinInputTokens          int64                        `json:"min_input_tokens"`
@@ -125,6 +146,13 @@ type QualityWindowHistory struct {
 	CacheRatio              *float64                     `json:"cache_ratio"`
 	AverageFirstTokenMs     *float64                     `json:"average_first_token_ms"`
 	FirstTokenSamples       int                          `json:"first_token_samples"`
+	QualityGrade            string                       `json:"quality_grade,omitempty"`
+	ExcellentRequests       int                          `json:"excellent_requests"`
+	GoodRequests            int                          `json:"good_requests"`
+	FairRequests            int                          `json:"fair_requests"`
+	AbnormalRequests        int                          `json:"abnormal_requests"`
+	UnknownRequests         int                          `json:"unknown_requests"`
+	QualifiedRequests       int                          `json:"qualified_requests"`
 	Result                  string                       `json:"result"`
 	Reason                  string                       `json:"reason"`
 	Models                  []adminapi.QualityModelUsage `json:"models"`
@@ -134,9 +162,14 @@ func (row *AccountStatus) clearUsage() {
 	row.Requests, row.InputTokens, row.CacheCreationTokens, row.CacheReadTokens = 0, 0, 0, 0
 	row.MinInputTokens, row.ExcludedSmallRequests, row.ExcludedUnknownRequests = 0, 0, 0
 	row.CacheRatio, row.AverageFirstTokenMs = nil, nil
-	row.Complete, row.FirstTokenSamples, row.FirstTokenWindows, row.FirstTokenLimitReached = false, 0, 0, false
+	row.QualityGrade = ""
+	row.QualityGradeCacheRatio = nil
+	row.QualityExcellentRequests, row.QualityGoodRequests, row.QualityFairRequests = 0, 0, 0
+	row.QualityAbnormalRequests, row.QualityUnknownRequests, row.QualityQualifiedRequests = 0, 0, 0
+	row.Complete, row.FirstTokenSamples, row.FirstTokenLimitReached = false, 0, false
 	row.SampleKey, row.SampleEndKey, row.FirstTokenSampleKey = "", "", ""
 	row.quality, row.QualitySampling = nil, nil
+	row.InstantEvictionTrigger = ""
 	row.QualityScanLimitReached = false
 }
 
@@ -169,58 +202,54 @@ type Status struct {
 }
 
 type ActionRecord struct {
-	AccountID              int64                         `json:"account_id"`
-	AdminURL               string                        `json:"admin_url"`
-	Executor               string                        `json:"executor"`
-	Action                 string                        `json:"action"`
-	Phase                  string                        `json:"phase"`
-	OriginalPriority       int                           `json:"original_priority"`
-	TargetPriority         int                           `json:"target_priority"`
-	OriginalSchedulable    bool                          `json:"original_schedulable"`
-	OriginalStatus         string                        `json:"original_status"`
-	AppliedAt              time.Time                     `json:"applied_at"`
-	Policy                 config.Rule                   `json:"policy"`
-	WindowMinutes          int                           `json:"window_minutes"`
-	TargetSchedulable      bool                          `json:"target_schedulable"`
-	Platform               string                        `json:"platform,omitempty"`
-	Group                  string                        `json:"group,omitempty"`
-	PendingField           string                        `json:"pending_field,omitempty"`
-	PendingPriority        int                           `json:"pending_priority,omitempty"`
-	PendingSchedulable     bool                          `json:"pending_schedulable"`
-	HoldUntil              *time.Time                    `json:"hold_until,omitempty"`
-	LastBadSample          string                        `json:"last_bad_sample,omitempty"`
-	LastQualityWindow      string                        `json:"last_quality_window,omitempty"`
-	QualityTracks          map[string]legacyQualityTrack `json:"quality_tracks,omitempty"`
-	QualityScope           string                        `json:"quality_scope,omitempty"`
-	QualityLegacyAnchor    string                        `json:"quality_legacy_anchor,omitempty"`
-	FirstTokenWindows      []firstTokenWindowMetric      `json:"first_token_windows,omitempty"`
-	FirstTokenThrough      string                        `json:"first_token_through,omitempty"`
-	QualityHistoryRetry    *qualityHistoryRetry          `json:"quality_history_retry,omitempty"`
-	QualityBadSince        *time.Time                    `json:"quality_bad_since,omitempty"`
-	QualityEvaluatedAt     *time.Time                    `json:"quality_evaluated_at,omitempty"`
-	QualityReason          string                        `json:"quality_reason,omitempty"`
-	FailureKind            string                        `json:"failure_kind,omitempty"`
-	FailureCount           int                           `json:"failure_count"`
-	RecoveryFailures       int                           `json:"recovery_failures"`
-	LastFailureAt          *time.Time                    `json:"last_failure_at,omitempty"`
-	AccountFault           bool                          `json:"account_fault"`
-	LastTemporaryState     string                        `json:"last_temporary_state,omitempty"`
-	RecoveryStartedAt      *time.Time                    `json:"recovery_started_at,omitempty"`
-	RecoveryDeadline       *time.Time                    `json:"recovery_deadline,omitempty"`
-	BadWindows             int                           `json:"bad_windows"`
-	GoodWindows            int                           `json:"good_windows"`
-	ProvisionalGoodWindows int                           `json:"provisional_good_windows,omitempty"`
-	DegradationLevel       int                           `json:"degradation_level"`
-	RecoveryTrial          bool                          `json:"recovery_trial"`
-	FallbackPending        bool                          `json:"fallback_pending,omitempty"`
-	TemporaryFailures      int                           `json:"temporary_failures"`
-	RecoveryAttempts       int                           `json:"recovery_attempts"`
-	LastRecoveryAttempt    time.Time                     `json:"last_recovery_attempt,omitempty"`
-	NextRetryAt            *time.Time                    `json:"next_retry_at,omitempty"`
-	StatusSince            time.Time                     `json:"status_since,omitempty"`
-	SampleSince            *time.Time                    `json:"sample_since,omitempty"`
-	Reason                 string                        `json:"reason,omitempty"`
-	LastState              string                        `json:"last_state,omitempty"`
+	AccountID           int64                         `json:"account_id"`
+	AdminURL            string                        `json:"admin_url"`
+	Executor            string                        `json:"executor"`
+	Action              string                        `json:"action"`
+	Phase               string                        `json:"phase"`
+	OriginalPriority    int                           `json:"original_priority"`
+	TargetPriority      int                           `json:"target_priority"`
+	OriginalSchedulable bool                          `json:"original_schedulable"`
+	OriginalStatus      string                        `json:"original_status"`
+	AppliedAt           time.Time                     `json:"applied_at"`
+	Policy              config.Rule                   `json:"policy"`
+	WindowMinutes       int                           `json:"window_minutes"`
+	TargetSchedulable   bool                          `json:"target_schedulable"`
+	Platform            string                        `json:"platform,omitempty"`
+	Group               string                        `json:"group,omitempty"`
+	PendingField        string                        `json:"pending_field,omitempty"`
+	PendingPriority     int                           `json:"pending_priority,omitempty"`
+	PendingSchedulable  bool                          `json:"pending_schedulable"`
+	HoldUntil           *time.Time                    `json:"hold_until,omitempty"`
+	LastBadSample       string                        `json:"last_bad_sample,omitempty"`
+	LastQualityWindow   string                        `json:"last_quality_window,omitempty"`
+	QualityTracks       map[string]legacyQualityTrack `json:"quality_tracks,omitempty"`
+	QualityScope        string                        `json:"quality_scope,omitempty"`
+	QualityLegacyAnchor string                        `json:"quality_legacy_anchor,omitempty"`
+	QualityHistoryRetry *qualityHistoryRetry          `json:"quality_history_retry,omitempty"`
+	QualityEvaluatedAt  *time.Time                    `json:"quality_evaluated_at,omitempty"`
+	QualityReason       string                        `json:"quality_reason,omitempty"`
+	FailureKind         string                        `json:"failure_kind,omitempty"`
+	FailureCount        int                           `json:"failure_count"`
+	RecoveryFailures    int                           `json:"recovery_failures"`
+	LastFailureAt       *time.Time                    `json:"last_failure_at,omitempty"`
+	AccountFault        bool                          `json:"account_fault"`
+	LastTemporaryState  string                        `json:"last_temporary_state,omitempty"`
+	RecoveryStartedAt   *time.Time                    `json:"recovery_started_at,omitempty"`
+	RecoveryDeadline    *time.Time                    `json:"recovery_deadline,omitempty"`
+	BadWindows          int                           `json:"bad_windows"`
+	GoodWindows         int                           `json:"good_windows"`
+	DegradationLevel    int                           `json:"degradation_level"`
+	RecoveryTrial       bool                          `json:"recovery_trial"`
+	FallbackPending     bool                          `json:"fallback_pending,omitempty"`
+	TemporaryFailures   int                           `json:"temporary_failures"`
+	RecoveryAttempts    int                           `json:"recovery_attempts"`
+	LastRecoveryAttempt time.Time                     `json:"last_recovery_attempt,omitempty"`
+	NextRetryAt         *time.Time                    `json:"next_retry_at,omitempty"`
+	StatusSince         time.Time                     `json:"status_since,omitempty"`
+	SampleSince         *time.Time                    `json:"sample_since,omitempty"`
+	Reason              string                        `json:"reason,omitempty"`
+	LastState           string                        `json:"last_state,omitempty"`
 }
 
 type Ledger struct {
@@ -230,6 +259,8 @@ type Ledger struct {
 	FallbackTriggered bool                     `json:"fallback_triggered,omitempty"`
 	FallbackAt        *time.Time               `json:"fallback_at,omitempty"`
 	FallbackReason    string                   `json:"fallback_reason,omitempty"`
+	FallbackAttempts  map[string]int           `json:"fallback_attempts,omitempty"`
+	FallbackAttempted map[string][]int64       `json:"fallback_attempted,omitempty"`
 }
 
 type Engine struct {
@@ -309,6 +340,12 @@ func (e *Engine) Apply(c config.Config) error {
 		if ledger.Records == nil {
 			ledger.Records = map[string]*ActionRecord{}
 		}
+		if ledger.FallbackAttempts == nil {
+			ledger.FallbackAttempts = map[string]int{}
+		}
+		if ledger.FallbackAttempted == nil {
+			ledger.FallbackAttempted = map[string][]int64{}
+		}
 		// An explicit off/on starts a new monitoring session. Keep unresolved
 		// owned settings recoverable, but release last session's manual accounts
 		// so their current host values become the next session's baseline.
@@ -329,6 +366,7 @@ func (e *Engine) Apply(c config.Config) error {
 			}
 			ledger.SamplingSince = e.clock().UTC()
 			ledger.FallbackTriggered, ledger.FallbackAt, ledger.FallbackReason = false, nil, ""
+			ledger.FallbackAttempts, ledger.FallbackAttempted = map[string]int{}, map[string][]int64{}
 		}
 		if err := save(ctx, e.store, ledger); err != nil {
 			return fmt.Errorf("无法重置监控采样：%w", err)
@@ -481,6 +519,12 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		if ledger.Records == nil {
 			ledger.Records = map[string]*ActionRecord{}
 		}
+		if ledger.FallbackAttempts == nil {
+			ledger.FallbackAttempts = map[string]int{}
+		}
+		if ledger.FallbackAttempted == nil {
+			ledger.FallbackAttempted = map[string][]int64{}
+		}
 	}
 	executor := c.ExecutorHostname != "" && c.ExecutorHostname == s.Hostname
 	if ledgerOK && executor && c.AutomationEnabled && ledger.SamplingSince.IsZero() {
@@ -540,7 +584,7 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		}
 		a, err := api.Account(ctx, id)
 		setting := accountSetting(c, id)
-		item := &managedAccount{setting: setting, selected: selected[id], snapshot: rates[id], row: AccountStatus{ID: id, Group: setting.Group, RateMode: setting.RateMode, FixedRate: setting.FixedRate, DesiredSchedulable: setting.DesiredSchedulable,
+		item := &managedAccount{setting: setting, selected: selected[id], snapshot: rates[id], row: AccountStatus{ID: id, Group: setting.Group, Fallback: setting.Fallback, RateMode: setting.RateMode, FixedRate: setting.FixedRate, DesiredSchedulable: setting.DesiredSchedulable,
 			State: "unknown", UpdatedAt: now}}
 		row := &item.row
 		items = append(items, item)
@@ -561,7 +605,7 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		item.account, item.readOK = a, true
 		row.ReadOK = true
 		row.Name, row.Status, row.Schedulable, row.Priority = a.Name, a.Status, a.Schedulable, a.Priority
-		row.Platform, row.Type = a.Platform, a.Type
+		row.Platform, row.Type, row.BaseURL = a.Platform, a.Type, a.BaseURL()
 		availabilityAccount := a
 		// Schedulable is an owned setting, not a host health condition. Capture
 		// its initial value for restoration; later changes are reconciled against
@@ -652,7 +696,6 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		row.AverageFirstTokenMs, row.FirstTokenSamples = w.AverageFirstTokenMs, w.FirstTokenSamples
 		row.MinInputTokens, row.ExcludedSmallRequests, row.ExcludedUnknownRequests =
 			w.MinInputTokens, w.ExcludedSmallRequests, w.ExcludedUnknownRequests
-		row.FirstTokenPeriods = firstTokenPeriods(rule)
 		row.FirstTokenLimitReached = w.FirstTokenLimitReached
 		row.SampleKey, row.SampleEndKey, row.FirstTokenSampleKey = w.SampleKey, w.SampleEndKey, w.FirstTokenSampleKey
 		if readErr == nil && item.history != nil {
@@ -660,15 +703,15 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			if record != nil && record.QualityHistoryRetry != nil {
 				anchor = latestSample(anchor, record.QualityHistoryRetry.Through)
 			}
-			w.SealQuality(since, anchor)
+			w.SealQuality(since, anchor, qualityWindowMaxAge(rule))
 			if w.QualityCurrent != nil && !w.QualityCurrent.WindowKnown && record != nil &&
 				record.QualityScope == accountQualityScope && record.LastQualityWindow != "" {
 				// A failed history write can leave its cursor behind the scan cap.
 				// The actions ledger still identifies a safe window boundary.
-				w.SealQuality(since, record.LastQualityWindow)
+				w.SealQuality(since, record.LastQualityWindow, qualityWindowMaxAge(rule))
 				if w.QualityCurrent.WindowKnown {
 					needed := qualityHistoryLimit - len(w.QualityWindows)
-					predecessors := w.QualityPredecessors(since, record.LastQualityWindow, needed)
+					predecessors := w.QualityPredecessors(since, record.LastQualityWindow, needed, qualityWindowMaxAge(rule))
 					item.priorQualityWindows = append(item.priorQualityWindows, predecessors...)
 					if len(predecessors) < needed {
 						row.Error = joinError(row.Error, "采集上限内无法补齐先前质量窗口历史")
@@ -679,7 +722,6 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			if policyChanged || (record != nil && record.QualityScope != accountQualityScope) {
 				record = nil // Use only metrics from the current policy and window format.
 			}
-			row.FirstTokenPeriodAverage, row.FirstTokenPeriodSamples, row.FirstTokenWindows = firstTokenSummary(record, item.qualityWindows, row.FirstTokenPeriods)
 		}
 		row.QualityScanLimitReached = w.QualityScanLimitReached
 		if readErr != nil {
@@ -704,7 +746,40 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		if s.SamplingActive && executor && ledgerOK && item.readOK && item.selected && item.account.Type == "apikey" {
 			rule := config.NormalizeRule(c.GroupRule(item.account.Platform, item.setting.Group))
 			writeQualityHistory(ctx, store, item, rule, now)
-			fillQualityStatus(&item.row, ledger.Records[strconv.FormatInt(item.row.ID, 10)], item.history)
+			fillQualityStatus(&item.row, ledger.Records[strconv.FormatInt(item.row.ID, 10)], item.history, rule)
+			var summary qualityGradeSummary
+			var cache *float64
+			if n := len(item.qualityWindows); n > 0 {
+				window := item.qualityWindows[n-1]
+				summary, cache = qualityGrade(rule.QualityGrades, window), window.CacheRatio
+			} else if item.history != nil && len(item.history.History) > 0 {
+				entry := item.history.History[0]
+				summary = qualityGradeSummary{Key: entry.QualityGrade, Reason: entry.Reason, Excellent: entry.ExcellentRequests,
+					Good: entry.GoodRequests, Fair: entry.FairRequests, Abnormal: entry.AbnormalRequests,
+					Unknown: entry.UnknownRequests, Qualified: entry.QualifiedRequests}
+				if summary.Key == "" {
+					summary.Key = entry.Result
+				}
+				cache = entry.CacheRatio
+			}
+			item.row.QualityGrade, item.row.QualityGradeCacheRatio = summary.Key, cache
+			item.row.QualityExcellentRequests, item.row.QualityGoodRequests, item.row.QualityFairRequests = summary.Excellent, summary.Good, summary.Fair
+			item.row.QualityAbnormalRequests, item.row.QualityUnknownRequests, item.row.QualityQualifiedRequests = summary.Abnormal, summary.Unknown, summary.Qualified
+		}
+		if item.setting.Fallback {
+			platform := item.row.Platform
+			item.row.FallbackAttempt = ledger.FallbackAttempts[platform]
+			item.row.FallbackState = "待命"
+			if fallbackAttempted(ledger, platform, item.row.ID) {
+				item.row.FallbackState = "已尝试"
+				if item.record != nil && item.record.RecoveryStartedAt != nil {
+					item.row.FallbackState = "恢复中"
+				} else if item.record != nil && item.record.HoldUntil != nil && now.Before(*item.record.HoldUntil) {
+					item.row.FallbackState = "退避"
+				} else if item.row.FallbackAttempt >= 2 {
+					item.row.FallbackState = "已停止"
+				}
+			}
 		}
 		s.Accounts = append(s.Accounts, item.row)
 	}

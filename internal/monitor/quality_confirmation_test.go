@@ -8,110 +8,109 @@ import (
 	"sub2api.local/cache-manager/internal/config"
 )
 
-func TestHTTPQualityConfirmsPersistedStreakAfterDwellWithoutNewWindow(t *testing.T) {
+func TestHTTPRegularQualityConfirmsDistinctConsecutiveWindowsWithoutDwell(t *testing.T) {
 	for _, tc := range []struct {
 		name, intervening string
+		trailingHealthy   bool
 		wantFault         bool
 	}{
-		{name: "unchanged", wantFault: true},
-		{name: "healthy completed window", intervening: "healthy"},
-		{name: "unknown completed window", intervening: "unknown-ttft"},
+		{name: "two windows in first poll", wantFault: true},
+		{name: "confirmed pair precedes a healthy window in same poll", trailingHealthy: true, wantFault: true},
+		{name: "healthy resets streak", intervening: "high-cache"},
+		{name: "pending resets streak", intervening: "unknown-ttft"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e, c, store, now, add, failNext := setupHTTPQuality(t, .8, 1000)
-			first := now.Add(180 * time.Second)
-			add(20, first, "bad", "m", "sync")
-			e.Cycle(context.Background(), first)
-			second := first.Add(time.Second)
-			add(20, second, "bad", "m", "stream")
-			e.Cycle(context.Background(), second)
-			if r := ledgerOf(t, store).Records["7"]; r.BadWindows != 2 || r.FailureCount != 0 {
-				t.Fatalf("expected two pending bad windows before dwell: %+v", r)
-			}
-			confirm := second.Add(180 * time.Second)
+			e, _, store, now, add, _ := setupHTTPQuality(t, .8, 1000)
+			at := now.Add(time.Second)
+			add(20, at, "bad", "a", "sync")
 			if tc.intervening != "" {
-				add(20, confirm.Add(-time.Second), tc.intervening, "m", "sync")
+				add(20, at, tc.intervening, "b", "stream")
 			}
-			e = restartMonitor(t, e, c, store, confirm)
-			failNext()
-			e.Cycle(context.Background(), confirm)
-			if r := ledgerOf(t, store).Records["7"]; r.FailureCount != 0 {
-				t.Fatalf("failed usage scan confirmed a fault: %+v", r)
+			add(20, at, "bad", "c", "sync")
+			if tc.trailingHealthy {
+				add(20, at, "high-cache", "d", "stream")
 			}
-			e.Cycle(context.Background(), confirm.Add(time.Second))
-			r := ledgerOf(t, store).Records["7"]
+			e.Cycle(context.Background(), at)
+			row, r := snapshotAccount(t, e, 7), ledgerOf(t, store).Records["7"]
 			if tc.wantFault {
-				if r.FailureCount != 1 || r.FailureKind != "quality" || snapshotAccount(t, e, 7).Schedulable {
-					t.Fatalf("successful scan without a new window failed to confirm the persisted streak: %+v", r)
+				if r.FailureCount != 1 || r.FailureKind != "quality" || row.Schedulable || r.HoldUntil == nil {
+					t.Fatalf("second distinct abnormal window did not trigger an immediate hold: row=%+v record=%+v", row, r)
 				}
-			} else if r.BadWindows != 0 || r.FailureCount != 0 || !snapshotAccount(t, e, 7).Schedulable {
-				t.Fatalf("intervening completed window failed to break the bad streak: %+v", r)
+			} else if r.BadWindows != 1 || r.FailureCount != 0 || !row.Schedulable {
+				t.Fatalf("intervening window did not break the abnormal streak: row=%+v record=%+v", row, r)
 			}
 		})
 	}
 }
 
-func TestHTTPQualityRecoversOnFifthTTFTPeriod(t *testing.T) {
+func TestHTTPRegularQualityAndSingleWindowRecoveryFollowConfiguredFairGrade(t *testing.T) {
 	for _, tc := range []struct {
-		name, penultimate, final string
-		wantRecovered            bool
+		name                     string
+		fairTTFT                 int
+		wantFault, wantRecovered bool
 	}{
-		{name: "100 healthy requests", penultimate: "healthy", final: "healthy", wantRecovered: true},
-		{name: "one slow window with in-range period average", penultimate: "healthy", final: "boundary-top-slow", wantRecovered: true},
-		{name: "period average exceeds cap", penultimate: "boundary-top-slow", final: "boundary-top-slow"},
-		{name: "missing TTFT in a completed window", penultimate: "unknown-ttft", final: "healthy"},
+		{name: "default 50s cap accepts slow sample", fairTTFT: 50000},
+		{name: "configured 18s cap pauses and accepts fair trial", fairTTFT: 18000, wantFault: true, wantRecovered: true},
+		{name: "configured 16s cap pauses and rejects trial", fairTTFT: 16000, wantFault: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e, c, store, now, add, _ := setupHTTPQuality(t, .8, 5000)
+			e, c, store, now, add, _ := setupHTTPQuality(t, 0, 0)
+			grades := config.DefaultQualityGrades()
+			if tc.wantFault {
+				grades.Good.MaxFirstTokenMs = 15000
+			}
+			grades.Fair.MaxFirstTokenMs = tc.fairTTFT
+			c.Rule.QualityGrades = grades
 			rule := c.GroupRules["general"]
-			rule.FirstTokenPeriods = config.Defaults().GroupRules["general"].FirstTokenPeriods
 			c.GroupRules["general"] = rule
 			if err := e.Apply(c); err != nil {
 				t.Fatal(err)
 			}
-			// Commit the changed period policy before starting the two bad windows.
-			e.Cycle(context.Background(), now)
-			first := now.Add(180 * time.Second)
-			add(20, first, "bad", "m", "sync")
-			e.Cycle(context.Background(), first)
-			second := first.Add(180 * time.Second)
-			add(20, second, "bad", "m", "stream")
-			e.Cycle(context.Background(), second)
+			at := now.Add(time.Second)
+			add(config.QualityWindowRequests, at, "boundary-top-slow", "m", "sync")
+			e.Cycle(context.Background(), at)
 			r := ledgerOf(t, store).Records["7"]
-			if r.HoldUntil == nil || r.FailureCount != 1 {
-				t.Fatalf("cache-only fault did not open a hold during TTFT warmup: %+v", r)
+			wantBad := 0
+			if tc.wantFault {
+				wantBad = 1
+			}
+			if !snapshotAccount(t, e, 7).Schedulable || r.FailureCount != 0 || r.BadWindows != wantBad {
+				t.Fatalf("one complete window was not evaluated independently: %+v", r)
+			}
+			at = at.Add(time.Second)
+			add(20, at, "boundary-top-slow", "m", "stream")
+			e.Cycle(context.Background(), at)
+			r = ledgerOf(t, store).Records["7"]
+			if !tc.wantFault {
+				if r.FailureCount != 0 || !snapshotAccount(t, e, 7).Schedulable {
+					t.Fatalf("a higher configured cap did not accept the same samples: %+v", r)
+				}
+				return
+			}
+			if r.FailureCount != 1 || r.HoldUntil == nil || snapshotAccount(t, e, 7).Schedulable {
+				t.Fatalf("two consecutive abnormal windows did not trigger a hold: %+v", r)
 			}
 			trial := *r.HoldUntil
 			e.Cycle(context.Background(), trial)
-			observation := trial.Add(300 * time.Second)
-			add(60, observation, "healthy", "m", "sync")
-			add(20, observation, tc.penultimate, "m", "stream")
-			add(19, observation, tc.final, "m", "stream")
-			e.Cycle(context.Background(), observation)
+			at = trial.Add(time.Second)
+			add(19, at, "configured-fair", "trial", "ws_v2")
+			e.Cycle(context.Background(), at)
 			row := snapshotAccount(t, e, 7)
-			if !row.RecoveryTrial || row.FirstTokenPeriodAverage != nil || row.QualityGoodWindows != 0 ||
-				row.QualitySampling == nil || row.QualitySampling.Requests != 19 {
-				t.Fatalf("99 trial requests were treated as five completed TTFT periods: %+v", row)
+			if !row.RecoveryTrial || row.State != "recovering" {
+				t.Fatalf("a partial trial window triggered recovery: %+v", row)
 			}
-			wantProvisional := 4
-			if tc.name == "missing TTFT in a completed window" {
-				wantProvisional = 0
-			}
-			if r := ledgerOf(t, store).Records["7"]; r.ProvisionalGoodWindows != wantProvisional {
-				t.Fatalf("unexpected provisional healthy-window count: want %d, got %+v", wantProvisional, r)
-			}
-			at := observation.Add(time.Second)
-			e = restartMonitor(t, e, c, store, at)
-			add(1, at, tc.final, "m", "stream")
+			at = at.Add(time.Second)
+			add(1, at, "configured-fair", "trial", "ws_v2")
 			e.Cycle(context.Background(), at)
 			row = snapshotAccount(t, e, 7)
-			if tc.wantRecovered {
-				if row.RecoveryTrial || row.State != "ready" || row.FirstTokenPeriodAverage == nil || *row.FirstTokenPeriodAverage > rule.MaxAverageFirstTokenMs ||
-					ledgerOf(t, store).Records["7"].ProvisionalGoodWindows < recoveryWindows(rule) || row.FailureCount != 1 {
-					t.Fatalf("five complete in-range TTFT periods did not finish recovery: %+v", row)
+			if !tc.wantRecovered {
+				if !row.RecoveryTrial || row.State != "recovering" || row.FailureCount != 1 || row.QualityBadWindows != 1 {
+					t.Fatalf("window below configured fair grade recovered or immediately failed the trial: %+v", row)
 				}
-			} else if !row.RecoveryTrial || row.QualityGoodWindows != 0 || row.FailureCount != 1 {
-				t.Fatalf("incomplete or out-of-range TTFT periods finished recovery or raised a new fault: %+v", row)
+				return
+			}
+			if row.RecoveryTrial || row.State != "ready" || !row.Schedulable || row.FailureCount != 1 {
+				t.Fatalf("one complete fair-grade window did not finish recovery independently of rolling TTFT: %+v", row)
 			}
 		})
 	}

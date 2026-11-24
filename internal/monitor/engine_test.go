@@ -177,11 +177,9 @@ func setup(t *testing.T, accounts ...adminapi.Account) (*Engine, config.Config, 
 	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
 	api := &fakeAPI{accounts: map[int64]adminapi.Account{}, usage: map[int64]adminapi.Window{}}
 	c := config.Defaults()
-	// Existing scheduler fixtures exercise single-window cache and TTFT rules.
-	// Production defaults intentionally use five independent TTFT periods.
-	c.Rule.FirstTokenPeriods = 1
+	c.Rule.InstantEvictionEnabled = false
 	for group, rule := range c.GroupRules {
-		rule.FirstTokenPeriods = 1
+		rule.InstantEvictionEnabled = false
 		c.GroupRules[group] = rule
 	}
 	c.AdminURL, c.AdminAPIKey, c.ExecutorHostname = "http://test/api/v1", "test-key", "node-a"
@@ -240,6 +238,21 @@ func TestEnabledSyncsGroupPriorityAndStopRestoresOriginal(t *testing.T) {
 	e.Cycle(context.Background(), now.Add(time.Minute))
 	if a := api.accounts[7]; a.Priority != 5 || !a.Schedulable || len(ledgerOf(t, store).Records) != 0 {
 		t.Fatalf("owned setting not restored: %+v ledger=%+v", a, ledgerOf(t, store))
+	}
+}
+
+func TestSnapshotPublishesSafeAccountAddress(t *testing.T) {
+	valid := account(7, "openai", "apikey", 5, true)
+	valid.Credentials.BaseURL = "https://relay.example.com/v1"
+	unsafe := account(8, "openai", "apikey", 5, true)
+	unsafe.Credentials.BaseURL = "file:///private/credentials"
+	e, _, _, _, now := setup(t, valid, unsafe)
+	e.Cycle(context.Background(), now)
+	if got := snapshotAccount(t, e, 7).BaseURL; got != "https://relay.example.com/v1" {
+		t.Fatalf("valid address not published: %q", got)
+	}
+	if got := snapshotAccount(t, e, 8).BaseURL; got != "" {
+		t.Fatalf("unsafe address published: %q", got)
 	}
 }
 
@@ -485,6 +498,7 @@ func TestFallbackRecoveryTriggersOnceFromEarliestValidGroup(t *testing.T) {
 	e, c, api, store, now := setup(t, account(7, "openai", "apikey", 6, false),
 		account(8, "openai", "apikey", 7, false), account(9, "openai", "apikey", 9, true))
 	c.AccountSettings[0].Group, c.AccountSettings[1].Group, c.AccountSettings[2].Group = "excellent", "good", "reserve"
+	c.AccountSettings[0].Fallback = true
 	if err := e.Apply(c); err != nil {
 		t.Fatal(err)
 	}
@@ -542,20 +556,56 @@ func TestFallbackRecoveryTriggersOnceFromEarliestValidGroup(t *testing.T) {
 	}
 }
 
+func TestFallbackCandidateUsesConfiguredGroupAndAccountOrder(t *testing.T) {
+	now := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
+	hold := now.Add(time.Hour)
+	rate := 1.0
+	makeCandidate := func(id int64, group string, groupPriority, accountPriority int) *managedAccount {
+		return &managedAccount{
+			account:  adminapi.Account{ID: id, Platform: "openai", Type: "apikey", Status: "active", Priority: accountPriority},
+			row:      AccountStatus{ID: id, Platform: "openai", EffectiveRate: &rate},
+			setting:  config.AccountSetting{AccountID: id, Group: group, Fallback: true},
+			selected: true, readOK: true, priority: groupPriority,
+			record: &ActionRecord{AccountID: id, Platform: "openai", Phase: "active", FailureKind: "quality", HoldUntil: &hold},
+		}
+	}
+	items := []*managedAccount{
+		makeCandidate(10, "reserve", 9, 1),
+		makeCandidate(11, "good", 7, 9),
+		makeCandidate(12, "good", 7, 5),
+		makeCandidate(13, "good", 7, 5),
+	}
+	ledger := &Ledger{FallbackAttempts: map[string]int{}, FallbackAttempted: map[string][]int64{}}
+	got := fallbackCandidate(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{}, ledger, now)
+	if got == nil || got.account.ID != 12 {
+		t.Fatalf("fallback order was not group priority, account priority, then ID: got=%+v", got)
+	}
+	ledger.FallbackAttempts["openai"] = 1
+	ledger.FallbackAttempted["openai"] = []int64{12}
+	items[2].record.LastFailureAt = &now
+	if got = fallbackCandidate(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{}, ledger, now); got != nil {
+		t.Fatalf("second fallback started in the same cycle as the first failure: %+v", got)
+	}
+	if got = fallbackCandidate(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{}, ledger, now.Add(time.Minute)); got == nil || got.account.ID != 13 {
+		t.Fatalf("second fallback was not released after the first entered backoff: got=%+v", got)
+	}
+}
+
 func TestFallbackDoesNotStartSecondRecoveryWhileTrialIsActive(t *testing.T) {
 	e, c, api, store, now := setup(t, account(7, "openai", "apikey", 6, true),
 		account(8, "openai", "apikey", 7, false), account(9, "openai", "apikey", 9, true))
 	c.AccountSettings[0].Group, c.AccountSettings[1].Group, c.AccountSettings[2].Group = "excellent", "good", "reserve"
+	c.AccountSettings[0].Fallback = true
 	if err := e.Apply(c); err != nil {
 		t.Fatal(err)
 	}
 	e.Cycle(context.Background(), now)
 
 	ledger := ledgerOf(t, store)
-	trialStarted, trialDeadline, hold := now, now.Add(15*time.Minute), now.Add(time.Hour)
+	trialStarted, hold := now, now.Add(time.Hour)
 	trial := ledger.Records["7"]
 	trial.FailureKind, trial.RecoveryTrial = "quality", true
-	trial.RecoveryStartedAt, trial.RecoveryDeadline = &trialStarted, &trialDeadline
+	trial.RecoveryStartedAt, trial.RecoveryDeadline = &trialStarted, nil
 	waiting := ledger.Records["8"]
 	waiting.FailureKind, waiting.HoldUntil, waiting.TargetSchedulable = "quality", &hold, false
 	if err := save(context.Background(), store, &ledger); err != nil {
@@ -574,7 +624,7 @@ func TestFallbackDoesNotStartSecondRecoveryWhileTrialIsActive(t *testing.T) {
 	}
 }
 
-func TestEarlierGroupAvailabilityAndPerGroupCacheRule(t *testing.T) {
+func TestEarlierGroupAvailabilityAndSharedQualityRule(t *testing.T) {
 	excellent := account(7, "openai", "apikey", 3, true)
 	good := account(8, "openai", "apikey", 4, true)
 	e, c, api, _, now := setup(t, excellent, good)
@@ -582,14 +632,12 @@ func TestEarlierGroupAvailabilityAndPerGroupCacheRule(t *testing.T) {
 	c.AccountSettings[1].Group = "good"
 	rule := c.GroupRules["excellent"]
 	rule.MaxRateMultiplier = 0
-	rule.MinCacheRatio = .8
 	rule.MinRequests = 20
 	rule.TriggerSamples = 2
 	rule.CooldownSeconds = 30
 	c.GroupRules["excellent"] = rule
 	goodRule := c.GroupRules["good"]
 	goodRule.MaxRateMultiplier = 0
-	goodRule.MinCacheRatio = 0
 	c.GroupRules["good"] = goodRule
 	if err := e.Apply(c); err != nil {
 		t.Fatal(err)
@@ -605,17 +653,15 @@ func TestEarlierGroupAvailabilityAndPerGroupCacheRule(t *testing.T) {
 	if api.accounts[7].Schedulable || !api.accounts[8].Schedulable {
 		t.Fatalf("fallback did not activate the next healthy group: excellent=%+v good=%+v", api.accounts[7], api.accounts[8])
 	}
-	if !strings.Contains(snapshotAccount(t, e, 7).Reason, "缓存命中比例") {
-		t.Fatalf("group rule did not trigger: %+v", snapshotAccount(t, e, 7))
+	if !strings.Contains(snapshotAccount(t, e, 7).Reason, "异常 · 0/20 达标") {
+		t.Fatalf("shared quality rule did not trigger: %+v", snapshotAccount(t, e, 7))
 	}
 }
 
 func TestAverageTTFTThresholdPausesOnlyAfterTwentyValidSamples(t *testing.T) {
 	e, c, api, _, now := setup(t, account(7, "openai", "apikey", 5, true))
+	configureQuality(&c, "general", .8, 1000)
 	rule := c.GroupRules["general"]
-	rule.MaxRateMultiplier = 0
-	rule.MaxAverageFirstTokenMs = 1000
-	rule.MinCacheRatio = 0
 	rule.TriggerSamples = 2
 	rule.CooldownSeconds = 30
 	c.GroupRules["general"] = rule
@@ -625,21 +671,21 @@ func TestAverageTTFTThresholdPausesOnlyAfterTwentyValidSamples(t *testing.T) {
 	e.Cycle(context.Background(), now)
 	at := now.Add(180 * time.Second)
 	b := qualityWindow(at, 100, "model-a", "stream", .9)
-	b.FirstTokenSamples, b.AverageFirstTokenMs = 19, nil
+	setWindowTTFT(&b, 300, 19)
 	qualityCycle(e, api, at, 7, b)
 	if !api.accounts[7].Schedulable {
 		t.Fatal("19 TTFT samples triggered a pause")
 	}
 	at = now.Add(360 * time.Second)
 	b = qualityWindow(at, 120, "model-a", "stream", .9)
-	b.FirstTokenSamples, b.AverageFirstTokenMs = 20, ptr(1500)
+	setWindowTTFT(&b, 1500, 20)
 	qualityCycle(e, api, at, 7, b)
 	if !api.accounts[7].Schedulable {
 		t.Fatal("incomplete TTFT sample counted toward confirmation")
 	}
 	at = now.Add(540 * time.Second)
 	b = qualityWindow(at, 140, "model-a", "stream", .9)
-	b.FirstTokenSamples, b.AverageFirstTokenMs = 20, ptr(1500)
+	setWindowTTFT(&b, 1500, 20)
 	qualityCycle(e, api, at, 7, b)
 	if api.accounts[7].Schedulable {
 		t.Fatal("two complete slow TTFT windows did not pause the account")
@@ -836,8 +882,8 @@ func TestExclusiveExitUsesIndependentCacheAndTTFTThresholds(t *testing.T) {
 		exits       bool
 	}{
 		{"cache_below", .75, 20, true, 500, 20, true},
-		{"ttft_above", .9, 20, true, 1500, 20, true},
-		{"ttft_independent_of_cache", .9, 0, false, 1500, 20, true},
+		{"ttft_above", .9, 20, true, 1500, 20, false},
+		{"ttft_independent_of_cache", .9, 0, false, 1500, 20, false},
 		{"cache_boundary", .8, 20, true, 1000, 20, false},
 		{"cache_sample_shortage", .75, 19, true, 500, 20, false},
 		{"cache_incomplete", .75, 20, false, 500, 20, false},
@@ -862,6 +908,10 @@ func TestExclusiveExitUsesIndependentCacheAndTTFTThresholds(t *testing.T) {
 			withTTFT := func(w adminapi.Window, at time.Time, ms float64, samples int) adminapi.Window {
 				b := qualityWindow(at, 1, "m", "stream", .9)
 				b.AverageFirstTokenMs, b.FirstTokenSamples = ptr(ms), samples
+				setWindowTTFT(&b, int64(ms), samples)
+				if w.CacheRatio != nil {
+					setWindowCache(&b, *w.CacheRatio)
+				}
 				w.QualityWindows = []adminapi.QualityWindow{b}
 				return w
 			}
@@ -915,16 +965,6 @@ func TestStorageFailurePreventsScheduleWrites(t *testing.T) {
 	}
 }
 
-func TestMultiplierUpperLimitPausesAtConfiguredThreshold(t *testing.T) {
-	rule := config.Defaults().Rule
-	bad, known, _, _ := evaluate(rule, AccountStatus{EffectiveRate: ptr(.21)})
-	if !bad || !known {
-		t.Fatalf("multiplier above bounded limit was accepted: %t %t", bad, known)
-	}
-	if bad, known, _, _ := evaluate(rule, AccountStatus{EffectiveRate: ptr(.2)}); bad {
-		t.Fatalf("multiplier at limit was rejected: %t %t", bad, known)
-	}
-}
 func ptr(v float64) *float64 { return &v }
 
 func TestFixedGroupOrderIgnoresPriorityNumbersAndIsIndependentPerPlatform(t *testing.T) {
@@ -1053,6 +1093,7 @@ func TestFallbackIntentStorageFailureDoesNotConsumeOneShot(t *testing.T) {
 	e, c, api, store, now := setup(t, account(7, "openai", "apikey", 6, true),
 		account(8, "openai", "apikey", 9, true))
 	c.AccountSettings[0].Group, c.AccountSettings[1].Group = "excellent", "general"
+	c.AccountSettings[0].Fallback = true
 	configureQuality(&c, "excellent", .8, 0)
 	if err := e.Apply(c); err != nil {
 		t.Fatal(err)

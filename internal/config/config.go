@@ -13,28 +13,72 @@ import (
 )
 
 type Rule struct {
-	MaxRateMultiplier               float64 `json:"max_rate_multiplier"`
-	MinCacheRatio                   float64 `json:"min_cache_ratio"`
-	MaxAverageFirstTokenMs          float64 `json:"max_average_first_token_ms"`
-	FirstTokenPeriods               int     `json:"first_token_periods"`
-	ExclusiveRateBelow              float64 `json:"exclusive_rate_below"`
-	ExclusiveMinCacheRatio          float64 `json:"exclusive_min_cache_ratio"`
-	ExclusiveMaxAverageFirstTokenMs float64 `json:"exclusive_max_average_first_token_ms"`
-	MinRequests                     int     `json:"min_requests"`
-	MinInputTokens                  int64   `json:"min_input_tokens"`
-	TriggerSamples                  int     `json:"trigger_samples"`
-	RecoverySamples                 int     `json:"recovery_samples"`
-	ConfirmationSeconds             int     `json:"confirmation_seconds"`
-	RecoverySeconds                 int     `json:"recovery_seconds"`
-	CooldownSeconds                 int     `json:"cooldown_seconds"`
-	Action                          string  `json:"action"`
-	PriorityPenalty                 int     `json:"priority_penalty"`
-	RateSource                      string  `json:"rate_source,omitempty"`
+	MaxRateMultiplier float64 `json:"max_rate_multiplier"`
+	// Legacy limits are accepted so existing configurations still load.
+	MinCacheRatio                   float64       `json:"min_cache_ratio"`
+	MaxAverageFirstTokenMs          float64       `json:"max_average_first_token_ms"`
+	QualityGrades                   QualityGrades `json:"quality_grades,omitzero"`
+	InstantEvictionEnabled          bool          `json:"instant_eviction_enabled"`
+	InstantEvictionSamples          int           `json:"instant_eviction_samples"`
+	InstantEvictionTTFTMs           int           `json:"instant_eviction_ttft_ms"`
+	InstantEvictionCacheRatio       float64       `json:"instant_eviction_cache_ratio"`
+	InstantEvictionHits             int           `json:"instant_eviction_hits"`
+	QualityWindowSeconds            int           `json:"quality_window_seconds"`
+	ExclusiveRateBelow              float64       `json:"exclusive_rate_below"`
+	ExclusiveMinCacheRatio          float64       `json:"exclusive_min_cache_ratio"`
+	ExclusiveMaxAverageFirstTokenMs float64       `json:"exclusive_max_average_first_token_ms"`
+	MinRequests                     int           `json:"min_requests"`
+	MinInputTokens                  int64         `json:"min_input_tokens"`
+	TriggerSamples                  int           `json:"trigger_samples"`
+	RecoverySamples                 int           `json:"recovery_samples"`
+	ConfirmationSeconds             int           `json:"confirmation_seconds,omitempty"`
+	RecoverySeconds                 int           `json:"recovery_seconds"`
+	CooldownSeconds                 int           `json:"cooldown_seconds"`
+	Action                          string        `json:"action"`
+	PriorityPenalty                 int           `json:"priority_penalty"`
+	RateSource                      string        `json:"rate_source,omitempty"`
+}
+
+// UnmarshalJSON accepts the removed first_token_periods field from older
+// configs, but deliberately drops it so it cannot be emitted or affect rules.
+func (r *Rule) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	delete(fields, "first_token_periods")
+	clean, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	type ruleAlias Rule
+	decoder := json.NewDecoder(bytes.NewReader(clean))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode((*ruleAlias)(r))
+}
+
+type QualityThreshold struct {
+	MinCacheRatio   float64 `json:"min_cache_ratio"`
+	MaxFirstTokenMs int     `json:"max_first_token_ms"`
+}
+
+type QualityGrades struct {
+	Healthy QualityThreshold `json:"healthy"`
+	Good    QualityThreshold `json:"good"`
+	Fair    QualityThreshold `json:"fair"`
+}
+
+func DefaultQualityGrades() QualityGrades {
+	return QualityGrades{
+		Healthy: QualityThreshold{MinCacheRatio: .9, MaxFirstTokenMs: 8000},
+		Good:    QualityThreshold{MinCacheRatio: .85, MaxFirstTokenMs: 12000},
+		Fair:    QualityThreshold{MinCacheRatio: .8, MaxFirstTokenMs: 20000},
+	}
 }
 
 // QualityWindowRequests is the fixed sample size for recent usage and quality rules.
 const QualityWindowRequests = 20
-const DefaultFirstTokenPeriods = 5
+const DefaultQualityWindowSeconds = 1800
 
 const DefaultMinInputTokens int64 = 40000
 const MaxMinInputTokens int64 = 1000000000
@@ -44,6 +88,7 @@ const MaxMinInputTokens int64 = 1000000000
 type AccountSetting struct {
 	AccountID          int64    `json:"account_id"`
 	Group              string   `json:"group"`
+	Fallback           bool     `json:"fallback,omitempty"`
 	RateMode           string   `json:"rate_mode"`
 	FixedRate          *float64 `json:"fixed_rate,omitempty"`
 	Platform           string   `json:"platform,omitempty"`
@@ -75,11 +120,35 @@ func DefaultGroupPriorities() map[string]int {
 }
 
 func defaultRule() Rule {
-	return Rule{MaxRateMultiplier: .2, MinCacheRatio: .8, MaxAverageFirstTokenMs: 10000, FirstTokenPeriods: DefaultFirstTokenPeriods, ExclusiveRateBelow: .05,
+	return Rule{MaxRateMultiplier: .2, MinCacheRatio: .8, MaxAverageFirstTokenMs: 10000,
+		InstantEvictionEnabled: true, InstantEvictionSamples: 5, InstantEvictionTTFTMs: 60000,
+		InstantEvictionCacheRatio: .5, InstantEvictionHits: 3,
+		QualityWindowSeconds: DefaultQualityWindowSeconds, ExclusiveRateBelow: .05,
 		ExclusiveMinCacheRatio: .8, ExclusiveMaxAverageFirstTokenMs: 10000,
 		MinRequests: QualityWindowRequests, MinInputTokens: DefaultMinInputTokens,
-		TriggerSamples: 2, RecoverySamples: 2, ConfirmationSeconds: 180, RecoverySeconds: 300,
+		TriggerSamples: 2, RecoverySamples: 1, RecoverySeconds: 0,
 		CooldownSeconds: 300, Action: "pause", PriorityPenalty: 10, RateSource: "account"}
+}
+
+func NormalizeInstantEviction(r Rule) Rule {
+	d := defaultRule()
+	if r.InstantEvictionSamples == 0 {
+		r.InstantEvictionSamples = d.InstantEvictionSamples
+	}
+	if r.InstantEvictionHits == 0 {
+		r.InstantEvictionHits = d.InstantEvictionHits
+	}
+	if r.InstantEvictionCacheRatio == 0 {
+		r.InstantEvictionCacheRatio = d.InstantEvictionCacheRatio
+	}
+	if r.InstantEvictionTTFTMs == 0 {
+		r.InstantEvictionTTFTMs = d.InstantEvictionTTFTMs
+	}
+	if r.RecoverySamples == 0 {
+		r.RecoverySamples = 1
+	}
+	r.RecoverySeconds = 0
+	return r
 }
 
 func Defaults() Config {
@@ -88,6 +157,7 @@ func Defaults() Config {
 	for _, id := range groupIDs {
 		groupRules[id] = rule
 	}
+	rule.QualityGrades = DefaultQualityGrades()
 	return Config{
 		AccountIDs: []int64{}, AccountSettings: []AccountSetting{}, GroupPriorities: DefaultGroupPriorities(),
 		GroupRules:  groupRules,
@@ -157,9 +227,13 @@ func Decode(raw []byte) (Config, error) {
 	}
 	c.AccountIDs = ids
 	c.Rule = NormalizeRule(c.Rule)
+	if err := validateQualityGrades(c.Rule.QualityGrades); err != nil {
+		return c, err
+	}
 	if err := validateRule(c.Rule); err != nil {
 		return c, err
 	}
+	instantEviction := c.Rule
 	if c.GroupRules == nil {
 		c.GroupRules = make(map[string]Rule, len(groupIDs))
 		for _, id := range groupIDs {
@@ -171,6 +245,13 @@ func Decode(raw []byte) (Config, error) {
 			return c, errors.New("异常条件包含无效分组")
 		}
 		rule = NormalizeRule(rule)
+		rule.QualityGrades = QualityGrades{}
+		rule.InstantEvictionEnabled = instantEviction.InstantEvictionEnabled
+		rule.InstantEvictionSamples = instantEviction.InstantEvictionSamples
+		rule.InstantEvictionTTFTMs = instantEviction.InstantEvictionTTFTMs
+		rule.InstantEvictionCacheRatio = instantEviction.InstantEvictionCacheRatio
+		rule.InstantEvictionHits = instantEviction.InstantEvictionHits
+		rule.RecoverySamples, rule.RecoverySeconds = 1, 0
 		if err := validateRule(rule); err != nil {
 			return c, err
 		}
@@ -178,7 +259,9 @@ func Decode(raw []byte) (Config, error) {
 	}
 	for _, id := range groupIDs {
 		if _, ok := c.GroupRules[id]; !ok {
-			c.GroupRules[id] = c.Rule
+			rule := instantEviction
+			rule.QualityGrades = QualityGrades{}
+			c.GroupRules[id] = rule
 		}
 	}
 	if c.AccountSettings == nil {
@@ -189,6 +272,7 @@ func Decode(raw []byte) (Config, error) {
 		selected[id] = true
 	}
 	seenSettings := map[int64]bool{}
+	fallbackByPlatform := map[string]int{}
 	for i := range c.AccountSettings {
 		setting := &c.AccountSettings[i]
 		if setting.AccountID <= 0 || !selected[setting.AccountID] || seenSettings[setting.AccountID] {
@@ -215,6 +299,17 @@ func Decode(raw []byte) (Config, error) {
 		}
 		if setting.Group != "temporary" && setting.RateMode == "fixed" && setting.FixedRate == nil {
 			return c, errors.New("固定倍率方案必须填写倍率")
+		}
+		if setting.Fallback {
+			if setting.Group == "temporary" {
+				return c, errors.New("临时组账号不能设置托底资格")
+			}
+			if setting.Platform != "" {
+				fallbackByPlatform[setting.Platform]++
+				if fallbackByPlatform[setting.Platform] > 2 {
+					return c, fmt.Errorf("平台 %s 最多设置 2 个托底账号", setting.Platform)
+				}
+			}
 		}
 	}
 	if c.GroupPriorities == nil {
@@ -268,6 +363,13 @@ func Decode(raw []byte) (Config, error) {
 				return c, errors.New("平台异常条件包含无效分组")
 			}
 			rule = NormalizeRule(rule)
+			rule.QualityGrades = QualityGrades{}
+			rule.InstantEvictionEnabled = instantEviction.InstantEvictionEnabled
+			rule.InstantEvictionSamples = instantEviction.InstantEvictionSamples
+			rule.InstantEvictionTTFTMs = instantEviction.InstantEvictionTTFTMs
+			rule.InstantEvictionCacheRatio = instantEviction.InstantEvictionCacheRatio
+			rule.InstantEvictionHits = instantEviction.InstantEvictionHits
+			rule.RecoverySamples, rule.RecoverySeconds = 1, 0
 			if err := validateRule(rule); err != nil {
 				return c, err
 			}
@@ -275,7 +377,13 @@ func Decode(raw []byte) (Config, error) {
 		}
 		for _, group := range groupIDs {
 			if _, ok := rules[group]; !ok {
-				rules[group] = c.GroupRules[group]
+				rule := c.GroupRules[group]
+				rule.InstantEvictionEnabled = instantEviction.InstantEvictionEnabled
+				rule.InstantEvictionSamples = instantEviction.InstantEvictionSamples
+				rule.InstantEvictionTTFTMs = instantEviction.InstantEvictionTTFTMs
+				rule.InstantEvictionCacheRatio = instantEviction.InstantEvictionCacheRatio
+				rule.InstantEvictionHits = instantEviction.InstantEvictionHits
+				rules[group] = rule
 			}
 		}
 		c.PlatformGroupRules[platform] = rules
@@ -304,28 +412,32 @@ func NormalizeRule(r Rule) Rule {
 	if r.MinInputTokens == 0 {
 		r.MinInputTokens = d.MinInputTokens
 	}
-	if r.FirstTokenPeriods == 0 {
-		r.FirstTokenPeriods = d.FirstTokenPeriods
+	if r.QualityWindowSeconds == 0 {
+		r.QualityWindowSeconds = d.QualityWindowSeconds
+	}
+	if r.InstantEvictionSamples == 0 {
+		r.InstantEvictionSamples = d.InstantEvictionSamples
+	}
+	if r.InstantEvictionTTFTMs == 0 {
+		r.InstantEvictionTTFTMs = d.InstantEvictionTTFTMs
+	}
+	if r.InstantEvictionCacheRatio == 0 {
+		r.InstantEvictionCacheRatio = d.InstantEvictionCacheRatio
+	}
+	if r.InstantEvictionHits == 0 {
+		r.InstantEvictionHits = d.InstantEvictionHits
 	}
 	if r.TriggerSamples == 0 {
 		r.TriggerSamples = d.TriggerSamples
 	}
-	if r.RecoverySamples == 0 {
-		r.RecoverySamples = d.RecoverySamples
-	}
+	// Recovery is decided by one complete healthy account window. Retain the
+	// legacy fields for configuration compatibility but no longer use them.
+	r.RecoverySamples, r.RecoverySeconds = 1, 0
 	// Old one-poll rules must not bypass independent-window confirmation.
 	if r.TriggerSamples == 1 {
 		r.TriggerSamples = 2
 	}
-	if r.RecoverySamples == 1 {
-		r.RecoverySamples = 2
-	}
-	if r.ConfirmationSeconds == 0 {
-		r.ConfirmationSeconds = d.ConfirmationSeconds
-	}
-	if r.RecoverySeconds == 0 {
-		r.RecoverySeconds = d.RecoverySeconds
-	}
+	r.ConfirmationSeconds = 0
 	if r.CooldownSeconds == 0 {
 		r.CooldownSeconds = d.CooldownSeconds
 	}
@@ -339,9 +451,6 @@ func NormalizeRule(r Rule) Rule {
 }
 
 func validateRule(r Rule) error {
-	if r.ConfirmationSeconds < 60 || r.ConfirmationSeconds > 86400 || r.RecoverySeconds < 60 || r.RecoverySeconds > 86400 {
-		return errors.New("质量确认与恢复观察时间须为 60–86400 秒")
-	}
 	if !validNumber(r.MaxRateMultiplier) || r.MaxRateMultiplier > 1000000 ||
 		!validNumber(r.MinCacheRatio) || r.MinCacheRatio > 1 || !validNumber(r.MaxAverageFirstTokenMs) || r.MaxAverageFirstTokenMs > 3600000 ||
 		!validNumber(r.ExclusiveRateBelow) || r.ExclusiveRateBelow > 1000000 {
@@ -354,18 +463,37 @@ func validateRule(r Rule) error {
 	if r.MinRequests != QualityWindowRequests {
 		return fmt.Errorf("调用窗口固定为 %d 次；旧版调用样本数配置须为 1–20", QualityWindowRequests)
 	}
-	if r.FirstTokenPeriods < 1 || r.FirstTokenPeriods > 20 {
-		return errors.New("平均首字时间周期须为 1–20 个窗口")
+	if r.QualityWindowSeconds < 60 || r.QualityWindowSeconds > 86400 {
+		return errors.New("采样窗口最长时长须为 60–86400 秒")
+	}
+	if r.InstantEvictionSamples < 1 || r.InstantEvictionSamples > QualityWindowRequests ||
+		r.InstantEvictionHits < 1 || r.InstantEvictionHits > r.InstantEvictionSamples ||
+		!validNumber(r.InstantEvictionCacheRatio) || r.InstantEvictionCacheRatio > 1 ||
+		r.InstantEvictionTTFTMs < 1000 || r.InstantEvictionTTFTMs > 3600000 {
+		return fmt.Errorf("实时切除窗口须为 1–%d 次，命中数须为 1–窗口大小，缓存门限须为 0–1，首字时间门限须为 1000–3600000 毫秒", QualityWindowRequests)
 	}
 	if r.MinInputTokens < 1 || r.MinInputTokens > MaxMinInputTokens {
 		return fmt.Errorf("最小输入上下文须为 1–%d token", MaxMinInputTokens)
 	}
-	if r.TriggerSamples < 1 || r.TriggerSamples > 100 || r.RecoverySamples < 1 || r.RecoverySamples > 100 ||
-		r.CooldownSeconds < 30 || r.CooldownSeconds > 86400 {
-		return errors.New("连续次数须为 1–100，恢复等待须为 30–86400 秒")
+	if r.TriggerSamples < 1 || r.TriggerSamples > 100 || r.CooldownSeconds < 30 || r.CooldownSeconds > 86400 {
+		return errors.New("连续次数须为 1–100，重试基准须为 30–86400 秒")
 	}
 	if r.Action != "pause" && r.Action != "deprioritize" {
 		return errors.New("动作必须为 pause 或 deprioritize")
+	}
+	return nil
+}
+
+func validateQualityGrades(grades QualityGrades) error {
+	for _, threshold := range [...]QualityThreshold{grades.Healthy, grades.Good, grades.Fair} {
+		if !validNumber(threshold.MinCacheRatio) || threshold.MinCacheRatio > 1 ||
+			threshold.MaxFirstTokenMs < 1 || threshold.MaxFirstTokenMs > 3600000 {
+			return errors.New("质量等级的缓存下限须为 0–100%，首字上限须为 1–3600000 ms")
+		}
+	}
+	if grades.Healthy.MinCacheRatio < grades.Good.MinCacheRatio || grades.Good.MinCacheRatio < grades.Fair.MinCacheRatio ||
+		grades.Healthy.MaxFirstTokenMs > grades.Good.MaxFirstTokenMs || grades.Good.MaxFirstTokenMs > grades.Fair.MaxFirstTokenMs {
+		return errors.New("质量等级从优秀到一般，缓存下限不得升高，首字上限不得降低")
 	}
 	return nil
 }
@@ -375,13 +503,17 @@ var platformPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 func validPlatform(s string) bool { return platformPattern.MatchString(s) }
 
 func (c Config) GroupRule(platform, group string) Rule {
-	if r, ok := c.PlatformGroupRules[platform][group]; ok {
-		return r
+	rule := c.Rule
+	if scoped, ok := c.PlatformGroupRules[platform][group]; ok {
+		rule = scoped
+	} else if scoped, ok := c.GroupRules[group]; ok {
+		rule = scoped
 	}
-	if r, ok := c.GroupRules[group]; ok {
-		return r
+	rule.QualityGrades = c.Rule.QualityGrades
+	if rule.QualityGrades == (QualityGrades{}) {
+		rule.QualityGrades = DefaultQualityGrades()
 	}
-	return c.Rule
+	return rule
 }
 func (c Config) GroupPriority(platform, group string) int {
 	if group == "temporary" {

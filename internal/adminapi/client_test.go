@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"sub2api.local/cache-manager/internal/config"
 )
 
 func reply(w http.ResponseWriter, data any) {
@@ -157,7 +159,7 @@ func TestRecentUsageStopsAtSessionBoundaryAndKeepsCacheAtScanLimit(t *testing.T)
 	}
 }
 
-func TestRecentUsageKeepsAllCacheRatiosAndTrimsTTFTAcrossPages(t *testing.T) {
+func TestRecentUsageKeepsAllCacheRatiosAndTTFTAcrossPages(t *testing.T) {
 	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
 	shared, since := now.Add(-time.Second), now.Add(-2*time.Second)
 	usage := func(id int64, at time.Time, model, requestType string, capacity, cache, ttft int64) Usage {
@@ -224,9 +226,9 @@ func TestRecentUsageKeepsAllCacheRatiosAndTrimsTTFTAcrossPages(t *testing.T) {
 	if sealed.FirstSample != since.Format(time.RFC3339Nano)+":91" ||
 		sealed.LastSample != shared.Format(time.RFC3339Nano)+":124" || sealed.Requests != 20 ||
 		sealed.CacheRatio == nil || *sealed.CacheRatio != .495 || sealed.FirstTokenSamples != 20 ||
-		sealed.AverageFirstTokenMs == nil || *sealed.AverageFirstTokenMs != 200 ||
+		sealed.AverageFirstTokenMs == nil || *sealed.AverageFirstTokenMs != 1160 ||
 		sealed.ExcludedSmallRequests != 0 || sealed.ExcludedUnknownRequests != 0 {
-		t.Fatalf("incorrect timeline, all-sample cache mean, or trimmed TTFT: %+v", sealed)
+		t.Fatalf("incorrect timeline or all-sample cache/TTFT means: %+v", sealed)
 	}
 	if window.Requests != 20 || window.FirstTokenSamples != 20 || window.CacheRatio == nil || *window.CacheRatio != *sealed.CacheRatio ||
 		window.AverageFirstTokenMs == nil || *window.AverageFirstTokenMs != *sealed.AverageFirstTokenMs {
@@ -339,6 +341,72 @@ func TestRecentUsageQualityRequiresTwentyCalls(t *testing.T) {
 				t.Fatalf("20 calls did not form a complete window with no remainder: %+v", w.QualityWindows)
 			}
 		})
+	}
+}
+
+func TestSealedQualityWindowRetainsBoundedRecentSamples(t *testing.T) {
+	now := time.Now().UTC()
+	rows := make([]Usage, config.QualityWindowRequests)
+	for i := range rows {
+		rows[i] = Usage{ID: int64(i + 1), AccountID: 7, CreatedAt: now.Add(time.Duration(i) * time.Second), Model: "a", RequestType: "sync",
+			InputTokens: tokenValue(5000), CacheCreationTokens: tokenValue(0), CacheReadTokens: tokenValue(35000), FirstTokenMs: tokenValue(int64(i))}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply(w, map[string]any{"items": rows})
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", time.Second)
+	defer client.Close()
+	w, err := client.RecentUsageSince(context.Background(), 7, time.Time{}, now.Add(time.Minute), 40000)
+	w.SealQuality(time.Time{}, "")
+	if err != nil || len(w.QualityWindows) != 1 || len(w.QualityWindows[0].Recent) != config.QualityWindowRequests {
+		t.Fatalf("bounded samples missing from a sealed window: %+v %v", w.QualityWindows, err)
+	}
+}
+
+func TestSealQualityResetsIncompleteWindowAfterMaxAge(t *testing.T) {
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	rows := make([]Usage, config.QualityWindowRequests)
+	for i := range rows {
+		at := now.Add(-31*time.Minute + time.Duration(i)*time.Second)
+		rows[i] = Usage{ID: int64(i + 1), AccountID: 7, CreatedAt: at, Model: "a", RequestType: "sync",
+			InputTokens: tokenValue(5000), CacheCreationTokens: tokenValue(0), CacheReadTokens: tokenValue(35000), FirstTokenMs: tokenValue(100)}
+	}
+	rows[len(rows)-1].CreatedAt = now
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply(w, map[string]any{"items": rows})
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", time.Second)
+	defer client.Close()
+	w, err := client.RecentUsageSince(context.Background(), 7, time.Time{}, now, 40000)
+	w.SealQuality(time.Time{}, "", 30*time.Minute)
+	if err != nil || len(w.QualityWindows) != 0 || w.QualityCurrent == nil || w.QualityCurrent.Requests != 1 {
+		t.Fatalf("an overlong incomplete window was not discarded: windows=%+v current=%+v error=%v", w.QualityWindows, w.QualityCurrent, err)
+	}
+}
+
+func TestRecentQualityEvictionUsesNewestFiveRequestWindow(t *testing.T) {
+	ttft := func(value int64) *int64 { return &value }
+	window := QualityWindow{Recent: []QualitySample{
+		{CacheRatio: .9, FirstTokenMs: ttft(100)}, {CacheRatio: .9, FirstTokenMs: ttft(100)},
+		{CacheRatio: .4, FirstTokenMs: ttft(100)}, {CacheRatio: .4, FirstTokenMs: ttft(100)},
+		{CacheRatio: .4, FirstTokenMs: ttft(100)},
+	}}
+	if failed, reason := window.RecentQualityEviction(5, 3, .5, 60000); !failed || !strings.Contains(reason, "cache") {
+		t.Fatalf("three cache hits in newest five requests were not detected: %t %q", failed, reason)
+	}
+	window.Recent[4] = QualitySample{CacheRatio: .9, FirstTokenMs: ttft(100)}
+	if failed, _ := window.RecentQualityEviction(5, 3, .5, 60000); failed {
+		t.Fatal("two cache hits in newest five requests incorrectly triggered eviction")
+	}
+	window.Recent = []QualitySample{
+		{CacheRatio: .9, FirstTokenMs: ttft(100)}, {CacheRatio: .9, FirstTokenMs: ttft(100)},
+		{CacheRatio: .9, FirstTokenMs: ttft(61000)}, {CacheRatio: .9, FirstTokenMs: ttft(61000)},
+		{CacheRatio: .9, FirstTokenMs: ttft(61000)},
+	}
+	if failed, reason := window.RecentQualityEviction(5, 3, .5, 60000); !failed || !strings.Contains(reason, "TTFT") {
+		t.Fatalf("three TTFT hits in newest five requests were not detected: %t %q", failed, reason)
 	}
 }
 
@@ -618,5 +686,30 @@ func TestTemporaryUnavailableReasonReportsOnlyActiveHostTimers(t *testing.T) {
 	}
 	if account.Active(later) || account.AvailabilityReason(later) == "" || account.TemporaryUnavailableReason(later) != "" {
 		t.Fatal("expired timers or explicit host status incorrectly cleared")
+	}
+}
+
+func TestAccountBaseURLReturnsOnlySafeHTTPAddresses(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "https", raw: " https://relay.example.com/v1 ", want: "https://relay.example.com/v1"},
+		{name: "http", raw: "http://relay.example.com", want: "http://relay.example.com"},
+		{name: "empty", raw: ""},
+		{name: "relative", raw: "/v1"},
+		{name: "credentials", raw: "https://user:pass@relay.example.com/v1"},
+		{name: "fragment", raw: "https://relay.example.com/v1#secret"},
+		{name: "unsupported scheme", raw: "file:///tmp/key"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			account := Account{}
+			account.Credentials.BaseURL = test.raw
+			if got := account.BaseURL(); got != test.want {
+				t.Fatalf("BaseURL()=%q, want %q", got, test.want)
+			}
+		})
 	}
 }
