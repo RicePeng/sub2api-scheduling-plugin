@@ -17,7 +17,7 @@
         <span>账号调用管理</span>
       </a>
       <div class="topbar-right">
-        <span class="version-label" id="top-version">v0.1.4</span>
+        <span class="version-label" id="top-version">v0.1.5</span>
         <span class="preview-tag"><span class="preview-dot"></span><span id="bridge-state">正在连接宿主</span></span>
       </div>
     </header>
@@ -40,6 +40,8 @@
           <a href="#view-groups">账号管理 <span class="tab-count" id="account-count">0</span></a>
           <a href="#view-rules">监控规则</a>
           <a href="#view-connection">管理连接与运行状态</a>
+          <a href="#view-events">操作记录</a>
+          <a href="#view-audit">配置审计</a>
         </div>
         <button class="automation-action is-off" id="automation-toggle" type="button" disabled title="先保存管理连接并添加账号">启动监控</button>
       </nav>
@@ -73,13 +75,32 @@
         </details>
         <section class="account-overview" aria-labelledby="account-overview-heading">
           <div class="overview-heading"><h3 id="account-overview-heading">账号运行情况</h3><span id="overview-reason">监控未启动</span></div>
-          <dl class="overview-metrics">
-            <div class="overview-stat"><dt>监控账号</dt><dd id="overview-total">0</dd></div>
-            <div class="overview-stat callable"><dt>可调用</dt><dd id="overview-callable">0</dd></div>
-            <div class="overview-stat exceptional"><dt>不可调用区</dt><dd id="overview-exception">0</dd></div>
-            <div class="overview-stat needs-rate"><dt>待设置倍率</dt><dd id="overview-needs-rate">0</dd></div>
-            <div class="overview-stat overall"><dt>整体监控</dt><dd id="overview-state">未启动</dd></div>
-          </dl>
+          <div class="overview-metric-groups">
+            <dl class="overview-metrics">
+              <div class="overview-stat"><dt>监控账号</dt><dd id="overview-total">0</dd></div>
+              <div class="overview-stat callable"><dt>可调用</dt><dd id="overview-callable">0</dd></div>
+              <div class="overview-stat exceptional"><dt>不可调用区</dt><dd id="overview-exception">0</dd></div>
+              <div class="overview-stat needs-rate"><dt>待设置倍率</dt><dd id="overview-needs-rate">0</dd></div>
+              <div class="overview-stat overall"><dt>运行状态</dt><dd id="overview-state">未启动</dd></div>
+            </dl>
+            <dl class="overview-metrics overview-metrics-detail">
+              <div class="overview-stat"><dt>窗口切换</dt><dd id="overview-switches">0</dd></div>
+              <div class="overview-stat"><dt>恢复失败</dt><dd id="overview-recovery-failures">0</dd></div>
+              <div class="overview-stat"><dt>临时异常</dt><dd id="overview-temporary-failures">0</dd></div>
+              <div class="overview-stat"><dt>托底触发</dt><dd id="overview-fallback-count">0</dd></div>
+              <div class="overview-stat"><dt>异常占比</dt><dd id="overview-abnormal-ratio">0%</dd></div>
+            </dl>
+          </div>
+        </section>
+        <section class="rule-section monitoring-timeline" aria-labelledby="monitoring-timeline-heading">
+          <div class="rule-section-head"><div><h3 id="monitoring-timeline-heading">调度决策时间线</h3><p>最近 50 次已确认的主调度切换。</p></div><span id="monitoring-timeline-count" class="runtime-pill">0 条</span></div>
+          <ol id="monitoring-timeline-list" class="monitoring-timeline-list"></ol>
+          <p id="monitoring-timeline-empty" class="runtime-scan-note">暂无切换记录</p>
+        </section>
+        <section class="rule-section monitoring-trend" aria-labelledby="monitoring-trend-heading">
+          <div class="rule-section-head"><div><h3 id="monitoring-trend-heading">整体指标趋势</h3><p>最近 30 个采集周期的图标、当前值与迷你趋势图。</p></div></div>
+          <ol id="monitoring-trend-list" class="monitoring-trend-list"></ol>
+          <p id="monitoring-trend-empty" class="runtime-scan-note">暂无趋势数据</p>
         </section>
         <div class="route-strip" aria-label="当前调用组与顺序" hidden>
           <span class="route-label">调用顺序</span>
@@ -143,7 +164,7 @@
             <dl class="runtime-grid">
               <div><dt>运行模式</dt><dd id="runtime-mode">未连接</dd></div>
               <div><dt>恢复记录存储</dt><dd id="runtime-storage">—</dd></div>
-              <div><dt>插件版本</dt><dd id="runtime-version">0.1.4</dd></div>
+              <div><dt>插件版本</dt><dd id="runtime-version">0.1.5</dd></div>
               <div><dt>最近采集</dt><dd id="runtime-last-poll">—</dd></div>
               <div><dt>下次采集</dt><dd id="runtime-next-poll">—</dd></div>
               <div><dt>当前平台</dt><dd id="runtime-platform">—</dd></div>
@@ -154,7 +175,13 @@
       </section>
 
       <section class="view" id="view-events" aria-labelledby="events-heading">
-        <div class="view-heading"><div><h2 id="events-heading">操作记录</h2><p>自动管理、恢复和人工变更检测记录。</p></div><div class="event-heading-actions"><span class="runtime-pill">最近 50 条</span><button class="button event-clear-button" id="event-clear" type="button" disabled>清空记录</button></div></div>
+        <div class="view-heading"><div><h2 id="events-heading">操作记录</h2><p>自动管理、恢复和人工变更检测记录。</p></div><div class="event-heading-actions"><span class="runtime-pill">最近 300 条</span><button class="button event-clear-button" id="event-clear" type="button" disabled>清空记录</button></div></div>
+        <div class="event-filters" role="search" aria-label="筛选操作记录">
+          <label>账号<select id="event-account-filter"><option value="">全部账号</option></select></label>
+          <label>类型<select id="event-category-filter"><option value="">全部类型</option><option value="scheduling">调度</option><option value="recovery">恢复</option><option value="manual">人工处理</option><option value="configuration">配置</option><option value="state">状态</option></select></label>
+          <label>关键词<input id="event-keyword-filter" type="search" maxlength="100" placeholder="操作或结果"></label>
+          <button class="button" id="event-filter-reset" type="button">重置筛选</button>
+        </div>
         <div class="event-table-frame">
           <table class="event-table">
             <thead><tr><th scope="col">时间</th><th scope="col">账号</th><th scope="col">操作</th><th scope="col">结果</th></tr></thead>
@@ -167,6 +194,12 @@
           <span id="event-page-label">第 1 / 1 页</span>
           <button class="page-button" id="event-next" type="button" aria-label="下一页" title="下一页">→</button>
         </div>
+      </section>
+
+      <section class="view" id="view-audit" aria-labelledby="audit-heading">
+        <div class="view-heading"><div><h2 id="audit-heading">配置审计</h2><p>最近 50 次规则、优先级和全局质量等级变更。</p></div><span class="runtime-pill">只读记录</span></div>
+        <div class="audit-list" id="audit-list"></div>
+        <div class="empty-state" id="audit-empty"><strong>暂无配置变更</strong><span>保存配置后，修改前后的值会显示在这里。</span></div>
       </section>
 
       <footer class="footer-line"><span>仅管理显式添加的 API Key 账号；通过管理 API 读取与执行。</span><a href="#top">返回页面顶部</a></footer>
@@ -216,7 +249,13 @@
         <div><dt>采样门槛</dt><dd id="runtime-detail-filter"></dd></div>
         <div hidden><dt>恢复阶段</dt><dd id="runtime-detail-recovery"></dd></div>
         <div><dt>错误请求（502 等）</dt><dd id="runtime-detail-error-requests"></dd></div>
+        <div><dt>恢复失败分类</dt><dd id="runtime-detail-recovery-failure"></dd></div>
       </dl>
+      <section class="runtime-account-events runtime-instant-eviction" id="runtime-instant-eviction" hidden>
+        <h3>实时切除快照</h3>
+        <p class="runtime-scan-note" id="runtime-instant-reason"></p>
+        <ol id="runtime-instant-samples"></ol>
+      </section>
       <dl class="runtime-detail-grid" id="runtime-diagnostics" hidden>
         <div><dt>状态开始时间</dt><dd id="runtime-detail-status-since"></dd></div>
         <div><dt>失败类型</dt><dd id="runtime-detail-failure-kind"></dd></div>
@@ -230,9 +269,14 @@
         <div><dt>质量窗口进度</dt><dd id="runtime-detail-quality-windows"></dd></div>
       </dl>
       <section class="runtime-account-events" aria-labelledby="runtime-account-events-heading">
-        <h3 id="runtime-account-events-heading">最近 5 条操作</h3>
+        <div class="runtime-account-events-head"><h3 id="runtime-account-events-heading">最近 30 条操作</h3><span id="runtime-account-events-page-label" class="runtime-scan-note"></span></div>
         <ol id="runtime-account-events"></ol>
         <p id="runtime-account-events-empty" class="runtime-scan-note">暂无操作记录</p>
+        <div class="event-pagination runtime-account-events-pagination" id="runtime-account-events-pagination" hidden>
+          <button class="page-button" id="runtime-account-events-prev" type="button" aria-label="上一条操作页" title="上一页">←</button>
+          <span id="runtime-account-events-page">第 1 / 1 页</span>
+          <button class="page-button" id="runtime-account-events-next" type="button" aria-label="下一条操作页" title="下一页">→</button>
+        </div>
       </section>
       <section class="runtime-quality" id="runtime-quality" aria-labelledby="runtime-quality-heading" hidden>
         <h3 id="runtime-quality-heading">最近 3 个采样窗口</h3>

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"sub2api.local/cache-manager/internal/adminapi"
@@ -29,6 +30,7 @@ type managedAccount struct {
 	qualityWindows                        []adminapi.QualityWindow
 	priorQualityWindows                   []adminapi.QualityWindow
 	priorQualityPending                   bool
+	recordResetHistory                    bool
 }
 
 func groupRank(group string) int {
@@ -120,6 +122,16 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 			r.QualityHistoryRetry = nil
 		}
 		if r.Group != item.setting.Group || r.Platform != a.Platform || policyDiffersForHealth(r.Policy, rule) {
+			if r.Group != item.setting.Group {
+				item.recordResetHistory = true
+				if err := clearQualityHistory(ctx, store, item.row.ID, c, ledger.SamplingSince); err != nil {
+					return fmt.Errorf("%w: 无法清空账号质量窗口历史：%v", errManagementPersistence, err)
+				}
+				if item.history != nil {
+					item.history.History, item.history.LastSample = nil, ""
+				}
+				item.recordResetHistory = false
+			}
 			resetHealth(r)
 			r.SampleSince = &now
 		} else if r.Policy.QualityGrades == (config.QualityGrades{}) {
@@ -229,7 +241,8 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 			row.InstantEvictionWindow, row.InstantEvictionHits = rule.InstantEvictionSamples, rule.InstantEvictionHits
 			cacheRatio := rule.InstantEvictionCacheRatio
 			row.InstantEvictionCache, row.InstantEvictionTTFTMs = &cacheRatio, rule.InstantEvictionTTFTMs
-			if sample, reason := freshInstantEviction(item, rule); sample != "" {
+			if sample, reason, samples := freshInstantEviction(item, rule); sample != "" {
+				row.InstantEvictionSamples = samples
 				recordFailure(r, "quality", reason, now, rule)
 				row.InstantEvictionTrigger = reason
 				r.LastBadSample = sample
@@ -472,22 +485,33 @@ func fallbackCandidate(items []*managedAccount, winners map[string]int, recovery
 			backoffStarted[item.account.Platform] = true
 		}
 	}
+	pendingPlatforms := map[string]bool{}
+	var pendingCandidate *managedAccount
 	for _, item := range items {
 		if item.record == nil || !item.record.FallbackPending {
 			continue
 		}
 		platform := item.account.Platform
+		if pendingPlatforms[platform] {
+			continue
+		}
+		pendingPlatforms[platform] = true
 		if !selectedCallAccount(item) || unknownPlatforms[platform] || unknownPlatforms["*"] ||
 			item.record.AccountFault || item.row.Error != "" || !item.account.Active(now) ||
 			(item.record.Policy.MaxRateMultiplier > 0 && (item.row.EffectiveRate == nil || *item.row.EffectiveRate > item.record.Policy.MaxRateMultiplier)) {
-			return nil
+			continue
 		}
-		return item
+		if pendingCandidate == nil {
+			pendingCandidate = item
+		}
+	}
+	if pendingCandidate != nil {
+		return pendingCandidate
 	}
 	candidates := []*managedAccount{}
 	for _, item := range items {
 		platform := item.account.Platform
-		if backoffStarted[platform] || unknownPlatforms[platform] || unknownPlatforms["*"] {
+		if pendingPlatforms[platform] || backoffStarted[platform] || unknownPlatforms[platform] || unknownPlatforms["*"] {
 			continue
 		}
 		if _, hasWinner := winners[platform]; hasWinner {
@@ -565,14 +589,16 @@ func fallbackAttempted(ledger *Ledger, platform string, id int64) bool {
 // Switches measure confirmed changes in the preferred ordinary account, not actual requests.
 // Keep this diagnostic out of the host's bounded durable ownership ledger.
 type switchTracker struct {
-	session time.Time
-	winners map[string]int64
-	events  []time.Time
+	session    time.Time
+	winners    map[string]int64
+	events     []time.Time
+	timeline   []SwitchDecision
+	cycleStart time.Time
 }
 
-func (s *switchTracker) observe(session time.Time, items []*managedAccount, unknownPlatforms map[string]bool, windowMinutes int, now time.Time) int {
+func (s *switchTracker) observe(session time.Time, items []*managedAccount, unknownPlatforms map[string]bool, windowMinutes int, now time.Time) ([]SwitchDecision, int) {
 	if s.winners == nil || !s.session.Equal(session) {
-		*s = switchTracker{session: session, winners: map[string]int64{}}
+		*s = switchTracker{session: session, winners: map[string]int64{}, timeline: []SwitchDecision{}}
 	}
 	current := map[string]*managedAccount{}
 	for _, item := range items {
@@ -596,6 +622,21 @@ func (s *switchTracker) observe(session time.Time, items []*managedAccount, unkn
 		previous := s.winners[platform]
 		if previous != 0 && previous != item.account.ID {
 			s.events = append(s.events, now)
+			previousName := ""
+			for _, candidate := range items {
+				if candidate.account.ID == previous {
+					previousName = candidate.row.Name
+					break
+				}
+			}
+			s.timeline = append([]SwitchDecision{{
+				Time: now.UTC(), Platform: platform, PreviousAccountID: previous, PreviousName: previousName,
+				SelectedAccountID: item.account.ID, SelectedName: item.row.Name,
+				Reason: switchReason(previousName, item), DurationMs: cycleDurationMs(s.cycleStart, now),
+			}}, s.timeline...)
+			if len(s.timeline) > 50 {
+				s.timeline = s.timeline[:50]
+			}
 		}
 		s.winners[platform] = item.account.ID
 	}
@@ -603,7 +644,64 @@ func (s *switchTracker) observe(session time.Time, items []*managedAccount, unkn
 	for len(s.events) > 0 && s.events[0].Before(cutoff) {
 		s.events = s.events[1:]
 	}
-	return len(s.events)
+	return append([]SwitchDecision{}, s.timeline...), len(s.events)
+}
+
+func (s *switchTracker) startCycle(now time.Time) {
+	s.cycleStart = now
+}
+
+func cycleDurationMs(start, end time.Time) int64 {
+	if start.IsZero() || end.Before(start) {
+		return 0
+	}
+	return end.Sub(start).Milliseconds()
+}
+
+func switchReason(previousName string, item *managedAccount) string {
+	if previousName == "" {
+		return "当前优先账号变为 " + item.row.Name
+	}
+	if item.row.Reason != "" {
+		return fmt.Sprintf("%s 退出优先调用；%s 接管：%s", previousName, item.row.Name, item.row.Reason)
+	}
+	return fmt.Sprintf("%s 退出优先调用；%s 按组和账号优先级接管", previousName, item.row.Name)
+}
+
+func monitoringMetrics(ledger *Ledger, c config.Config, items []*managedAccount, switches int, now time.Time) MonitoringMetrics {
+	metrics := MonitoringMetrics{WindowMinutes: max(1, c.WindowMinutes), SwitchCount: switches,
+		FallbackTriggered: ledger.FallbackTriggered}
+	for _, attempted := range ledger.FallbackAttempted {
+		metrics.FallbackCount += len(attempted)
+	}
+	for _, item := range items {
+		if !item.selected {
+			continue
+		}
+		metrics.ManagedAccounts++
+		if item.row.State == "account_error" || item.row.State == "manual_change" || item.row.State == "paused" || item.row.State == "unavailable" {
+			metrics.AbnormalAccounts++
+		}
+		if item.account.Active(now) && item.row.Schedulable {
+			metrics.CallableAccounts++
+		}
+		if item.record != nil {
+			metrics.RecoveryFailures += item.record.RecoveryFailures
+			metrics.TemporaryFailures += item.record.TemporaryFailures
+		}
+	}
+	if metrics.ManagedAccounts > 0 {
+		metrics.AbnormalRatio = float64(metrics.AbnormalAccounts) / float64(metrics.ManagedAccounts)
+	}
+	switch {
+	case metrics.AbnormalRatio >= .5 || switches >= frequentSwitchThreshold:
+		metrics.Trend = "degrading"
+	case metrics.AbnormalRatio > 0:
+		metrics.Trend = "watch"
+	default:
+		metrics.Trend = "stable"
+	}
+	return metrics
 }
 
 func monitoringSummary(ledger *Ledger, c config.Config, items []*managedAccount, switches int, now time.Time) (string, string) {
@@ -657,8 +755,28 @@ func recordFailure(r *ActionRecord, kind, reason string, now time.Time, rule con
 	r.DegradationLevel = min(16, r.DegradationLevel+1)
 	until := now.Add(retryBackoff(rule.CooldownSeconds, r.DegradationLevel))
 	r.FailureKind, r.Reason, r.LastFailureAt, r.HoldUntil = kind, reason, &now, &until
+	r.RecoveryFailureKind, r.RecoveryFailureAt = recoveryFailureKind(kind, reason), &now
 	r.RecoveryTrial, r.RecoveryStartedAt, r.RecoveryDeadline = false, nil, nil
 	r.GoodWindows = 0
+}
+
+func recoveryFailureKind(kind, reason string) string {
+	text := strings.ToLower(reason)
+	switch {
+	case strings.Contains(reason, "权限") || strings.Contains(text, "forbidden") || strings.Contains(text, "unauthorized"):
+		return "permission"
+	case strings.Contains(reason, "样本") || strings.Contains(reason, "窗口") || strings.Contains(reason, "请求不足"):
+		return "quality_window"
+	case strings.Contains(reason, "人工") || strings.Contains(reason, "manual"):
+		return "manual"
+	case strings.Contains(reason, "宿主") || strings.Contains(reason, "限流") ||
+		strings.Contains(reason, "过载") || strings.Contains(reason, "不可调度"):
+		return "host"
+	case kind == "temporary":
+		return "host"
+	default:
+		return "unknown"
+	}
 }
 func retryFailed(r *ActionRecord, reason string, now time.Time, rule config.Rule) {
 	r.RecoveryFailures++
@@ -720,6 +838,7 @@ func fillRecordDetails(row *AccountStatus, r *ActionRecord) {
 	row.InstantEvictionWindow, row.InstantEvictionHits = policy.InstantEvictionSamples, policy.InstantEvictionHits
 	cacheRatio := policy.InstantEvictionCacheRatio
 	row.InstantEvictionCache, row.InstantEvictionTTFTMs = &cacheRatio, policy.InstantEvictionTTFTMs
+	row.RecoveryFailureKind, row.RecoveryFailureAt = r.RecoveryFailureKind, r.RecoveryFailureAt
 	row.FailureKind, row.FailureCount = r.FailureKind, r.FailureCount
 	row.TemporaryFailures, row.RecoveryAttempts, row.RecoveryFailures = r.TemporaryFailures, r.RecoveryAttempts, r.RecoveryFailures
 	row.LastFailureAt, row.NextRetryAt = r.LastFailureAt, r.HoldUntil
@@ -730,7 +849,7 @@ func fillRecordDetails(row *AccountStatus, r *ActionRecord) {
 	}
 	row.DegradationLevel, row.RecoveryTrial = r.DegradationLevel, r.RecoveryTrial
 	row.RecoveryStartedAt, row.RecoveryDeadline = r.RecoveryStartedAt, r.RecoveryDeadline
-	row.ErrorMetricsAvailable, row.ErrorRequests = false, nil
+	row.ErrorMetricsAvailable, row.ErrorRequests, row.ErrorMetricsSource = false, nil, "宿主暂不提供"
 }
 func clearHealthDetails(row *AccountStatus) {
 	row.StatusSince, row.LastFailureAt, row.LastRecoveryAttemptAt, row.NextRetryAt, row.RecoveryAt = nil, nil, nil, nil, nil
@@ -739,6 +858,8 @@ func clearHealthDetails(row *AccountStatus) {
 	row.QualityBadWindows, row.QualityGoodWindows = 0, 0
 	row.InstantEvictionWindow, row.InstantEvictionHits = 0, 0
 	row.InstantEvictionCache, row.InstantEvictionTTFTMs, row.InstantEvictionTrigger = nil, 0, ""
+	row.InstantEvictionSamples = nil
+	row.RecoveryFailureKind, row.RecoveryFailureAt = "", nil
 	row.RecoveryTrial, row.RecoveryStartedAt, row.RecoveryDeadline = false, nil, nil
 }
 

@@ -109,8 +109,13 @@ func (a Account) TemporaryUnavailableReason(now time.Time) string {
 type Window struct {
 	Requests                int
 	InputTokens             int64
+	OutputTokens            int64
 	CacheCreationTokens     int64
 	CacheReadTokens         int64
+	TotalCost               float64
+	ActualCost              float64
+	DurationMs              int64
+	DurationSamples         int
 	CacheRatio              *float64
 	AccountRate             *float64
 	Complete                bool
@@ -130,6 +135,9 @@ type Window struct {
 	MinInputTokens          int64
 	ExcludedSmallRequests   int
 	ExcludedUnknownRequests int
+	ErrorMetricsAvailable   bool
+	ErrorMetricsSource      string
+	ErrorRequests           int
 }
 
 // A QualityWindow contains consecutive eligible calls across the account.
@@ -140,6 +148,14 @@ type QualityWindow struct {
 	CacheRatio              *float64
 	AverageFirstTokenMs     *float64
 	FirstTokenSamples       int
+	InputTokens             int64
+	OutputTokens            int64
+	CacheCreationTokens     int64
+	CacheReadTokens         int64
+	TotalCost               float64
+	ActualCost              float64
+	DurationMs              int64
+	DurationSamples         int
 	FirstSample             string
 	LastSample              string
 	MinInputTokens          int64
@@ -157,8 +173,15 @@ type QualitySample struct {
 // RecentQualityEviction checks consecutive rolling windows newest-first. A hit
 // is one request below cacheLimit or above ttftLimit; an absent TTFT is not a hit.
 func (w QualityWindow) RecentQualityEviction(size, hits int, cacheLimit float64, ttftLimit int64) (bool, string) {
+	failed, reason, _ := w.RecentQualityEvictionWithSamples(size, hits, cacheLimit, ttftLimit)
+	return failed, reason
+}
+
+// RecentQualityEvictionWithSamples returns the exact newest rolling segment
+// that triggered the decision, not merely the final window.
+func (w QualityWindow) RecentQualityEvictionWithSamples(size, hits int, cacheLimit float64, ttftLimit int64) (bool, string, []QualitySample) {
 	if size < 1 || hits < 1 || hits > size || len(w.Recent) < size {
-		return false, ""
+		return false, "", nil
 	}
 	for end := len(w.Recent); end >= size; end-- {
 		cacheHits, ttftHits := 0, 0
@@ -171,19 +194,27 @@ func (w QualityWindow) RecentQualityEviction(size, hits int, cacheLimit float64,
 			}
 		}
 		if cacheHits >= hits {
-			return true, fmt.Sprintf("cache below %.1f%% hit %d/%d", cacheLimit*100, hits, size)
+			return true, fmt.Sprintf("cache below %.1f%% hit %d/%d", cacheLimit*100, hits, size), append([]QualitySample{}, w.Recent[end-size:end]...)
 		}
 		if ttftHits >= hits {
-			return true, fmt.Sprintf("TTFT above %d ms hit %d/%d", ttftLimit, hits, size)
+			return true, fmt.Sprintf("TTFT above %d ms hit %d/%d", ttftLimit, hits, size), append([]QualitySample{}, w.Recent[end-size:end]...)
 		}
 	}
-	return false, ""
+	return false, "", nil
 }
 
 type QualityModelUsage struct {
 	Model               string   `json:"model"`
 	RequestType         string   `json:"request_type"`
 	Requests            int      `json:"requests"`
+	InputTokens         int64    `json:"input_tokens"`
+	OutputTokens        int64    `json:"output_tokens"`
+	CacheCreationTokens int64    `json:"cache_creation_tokens"`
+	CacheReadTokens     int64    `json:"cache_read_tokens"`
+	TotalCost           float64  `json:"total_cost"`
+	ActualCost          float64  `json:"actual_cost"`
+	DurationMs          int64    `json:"duration_ms"`
+	DurationSamples     int      `json:"duration_samples"`
 	CacheRatio          *float64 `json:"cache_ratio"`
 	AverageFirstTokenMs *float64 `json:"average_first_token_ms"`
 	FirstTokenSamples   int      `json:"first_token_samples"`
@@ -192,6 +223,11 @@ type QualityModelUsage struct {
 type qualityTotals struct {
 	requests, firstTokenSamples             int
 	inputTokens, creationTokens, readTokens int64
+	outputTokens                            int64
+	totalCost                               float64
+	actualCost                              float64
+	durationMs                              int64
+	durationSamples                         int
 	ttftSum                                 float64
 }
 
@@ -199,11 +235,35 @@ type qualitySamples struct {
 	cache                   [config.QualityWindowRequests]*big.Rat
 	ttft                    [config.QualityWindowRequests]int64
 	requests, ttftAvailable int
+	inputTokens             int64
+	outputTokens            int64
+	creationTokens          int64
+	readTokens              int64
+	totalCost               float64
+	actualCost              float64
+	durationMs              int64
+	durationSamples         int
 }
 
 func (s *qualitySamples) add(u Usage, total int64) {
 	s.cache[s.requests] = new(big.Rat).SetFrac(big.NewInt(*u.CacheReadTokens), big.NewInt(total))
 	s.requests++
+	s.inputTokens += *u.InputTokens
+	s.creationTokens += *u.CacheCreationTokens
+	s.readTokens += *u.CacheReadTokens
+	if u.OutputTokens != nil && *u.OutputTokens >= 0 {
+		s.outputTokens += *u.OutputTokens
+	}
+	if u.TotalCost != nil && validNumber(*u.TotalCost) {
+		s.totalCost += *u.TotalCost
+	}
+	if u.ActualCost != nil && validNumber(*u.ActualCost) {
+		s.actualCost += *u.ActualCost
+	}
+	if u.DurationMs != nil && *u.DurationMs >= 0 {
+		s.durationMs += *u.DurationMs
+		s.durationSamples++
+	}
 	if u.FirstTokenMs != nil && *u.FirstTokenMs >= 0 {
 		s.ttft[s.ttftAvailable] = *u.FirstTokenMs
 		s.ttftAvailable++
@@ -244,6 +304,19 @@ func qualityTTFTAverage(values []int64) *float64 {
 
 func (s *qualityTotals) add(u Usage) {
 	s.requests++
+	if u.OutputTokens != nil && *u.OutputTokens >= 0 {
+		s.outputTokens += *u.OutputTokens
+	}
+	if u.TotalCost != nil && validNumber(*u.TotalCost) {
+		s.totalCost += *u.TotalCost
+	}
+	if u.ActualCost != nil && validNumber(*u.ActualCost) {
+		s.actualCost += *u.ActualCost
+	}
+	if u.DurationMs != nil && *u.DurationMs >= 0 {
+		s.durationMs += *u.DurationMs
+		s.durationSamples++
+	}
 	s.inputTokens += *u.InputTokens
 	s.creationTokens += *u.CacheCreationTokens
 	s.readTokens += *u.CacheReadTokens
@@ -277,10 +350,17 @@ type Usage struct {
 	RequestType         string    `json:"request_type"`
 	CreatedAt           time.Time `json:"created_at"`
 	InputTokens         *int64    `json:"input_tokens"`
+	OutputTokens        *int64    `json:"output_tokens"`
 	CacheCreationTokens *int64    `json:"cache_creation_tokens"`
 	CacheReadTokens     *int64    `json:"cache_read_tokens"`
 	AccountRate         *float64  `json:"account_rate_multiplier"`
+	TotalCost           *float64  `json:"total_cost"`
+	ActualCost          *float64  `json:"actual_cost"`
+	DurationMs          *int64    `json:"duration_ms"`
 	FirstTokenMs        *int64    `json:"first_token_ms"`
+	HTTPStatus          *int      `json:"http_status"`
+	StatusCode          *int      `json:"status_code"`
+	IsError             *bool     `json:"is_error"`
 }
 
 func (u Usage) inputContext() (int64, bool) {
@@ -315,7 +395,8 @@ func (c *Client) RecentUsage(ctx context.Context, id int64, until time.Time) (Wi
 // both metrics and never treat management errors as usage.
 func (c *Client) RecentUsageSince(ctx context.Context, id int64, since, until time.Time, minInputTokens int64) (Window, error) {
 	const sampleSize, pageSize, maxPages = config.QualityWindowRequests, 100, 50
-	w := Window{Complete: true, MinInputTokens: minInputTokens}
+	w := Window{Complete: true, MinInputTokens: minInputTokens, ErrorMetricsSource: "宿主暂不提供"}
+	httpFieldSeen, isErrorFieldSeen := false, false
 	seen := map[int64]struct{}{}
 	var rolling qualitySamples
 	var previous Usage
@@ -392,6 +473,19 @@ func (c *Client) RecentUsageSince(ctx context.Context, id int64, since, until ti
 				w.AccountRate = u.AccountRate
 			}
 			w.qualityRows = append(w.qualityRows, u)
+			status := usageHTTPStatus(u)
+			if status != nil {
+				httpFieldSeen = true
+				if *status >= 500 {
+					w.ErrorRequests++
+				}
+			}
+			if u.IsError != nil {
+				isErrorFieldSeen = true
+				if *u.IsError && status == nil {
+					w.ErrorRequests++
+				}
+			}
 			if w.Requests < sampleSize && qualityRequestIdentity(u) {
 				total, capacityKnown := u.inputContext()
 				if !capacityKnown || total < minInputTokens {
@@ -429,8 +523,23 @@ func (c *Client) RecentUsageSince(ctx context.Context, id int64, since, until ti
 		}
 	}
 	w.qualityOldest, w.qualityRead = previous, true
+	if httpFieldSeen && isErrorFieldSeen && len(w.qualityRows) > 0 {
+		w.ErrorMetricsAvailable, w.ErrorMetricsSource = true, "宿主 usage"
+	} else {
+		w.ErrorRequests = 0
+	}
 	finish()
 	return w, nil
+}
+
+func usageHTTPStatus(u Usage) *int {
+	if u.HTTPStatus != nil && *u.HTTPStatus > 0 {
+		return u.HTTPStatus
+	}
+	if u.StatusCode != nil && *u.StatusCode > 0 {
+		return u.StatusCode
+	}
+	return nil
 }
 
 func countExcluded(known bool, small, unknown *int) {
@@ -537,10 +646,19 @@ func (w *Window) SealQuality(since time.Time, after string, maxAges ...time.Dura
 		// look healthy. Per-model averages are diagnostic and show their sample counts.
 		current.CacheRatio, current.AverageFirstTokenMs = samples.averages()
 		current.FirstTokenSamples = samples.ttftAvailable
+		current.InputTokens, current.OutputTokens = samples.inputTokens, samples.outputTokens
+		current.CacheCreationTokens, current.CacheReadTokens = samples.creationTokens, samples.readTokens
+		current.TotalCost, current.DurationMs = samples.totalCost, samples.durationMs
+		current.ActualCost = samples.actualCost
+		current.DurationSamples = samples.durationSamples
 		current.Models = make([]QualityModelUsage, 0, len(models))
 		for key, model := range models {
 			current.Models = append(current.Models, QualityModelUsage{Model: key.model, RequestType: key.requestType,
-				Requests: model.requests, CacheRatio: cacheRatio(model.inputTokens, model.creationTokens, model.readTokens),
+				Requests: model.requests, InputTokens: model.inputTokens, OutputTokens: model.outputTokens,
+				CacheCreationTokens: model.creationTokens, CacheReadTokens: model.readTokens,
+				TotalCost: model.totalCost, ActualCost: model.actualCost, DurationMs: model.durationMs,
+				DurationSamples:     model.durationSamples,
+				CacheRatio:          cacheRatio(model.inputTokens, model.creationTokens, model.readTokens),
 				AverageFirstTokenMs: model.averageTTFT(), FirstTokenSamples: model.firstTokenSamples})
 		}
 		sort.Slice(current.Models, func(i, j int) bool {

@@ -209,6 +209,18 @@ func TestFallbackAccountsAreLimitedPerPlatformAndLegacyPeriodsAreIgnored(t *test
 	if _, err := Decode([]byte(raw)); err == nil {
 		t.Fatal("more than two fallback accounts for a platform were accepted")
 	}
+	raw = `{"account_ids":[1,2,3],"account_settings":[{"account_id":1,"group":"general","fallback":true},{"account_id":2,"group":"good","fallback":true},{"account_id":3,"group":"reserve","fallback":true}]}`
+	if _, err := Decode([]byte(raw)); err == nil {
+		t.Fatal("more than two fallback accounts with unknown platform were accepted")
+	}
+	raw = `{"account_ids":[1,2,3],"account_settings":[{"account_id":1,"platform":"openai","group":"general","fallback":true},{"account_id":2,"platform":"openai","group":"good","fallback":true},{"account_id":3,"group":"reserve","fallback":true}]}`
+	if _, err := Decode([]byte(raw)); err == nil {
+		t.Fatal("unknown-platform fallback was allowed to exceed a named platform's limit")
+	}
+	raw = strings.Replace(raw, `"account_id":3`, `"account_id":3,"platform":"unknown"`, 1)
+	if _, err := Decode([]byte(raw)); err == nil {
+		t.Fatal("literal unknown platform bypassed the fallback limit")
+	}
 	raw = `{"account_ids":[1],"account_settings":[{"account_id":1,"platform":"openai","group":"general","fallback":true}],"rule":{"first_token_periods":5}}`
 	c, err := Decode([]byte(raw))
 	if err != nil || !c.AccountSettings[0].Fallback || strings.Contains(string(c.JSON()), "first_token_periods") {

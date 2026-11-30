@@ -119,6 +119,66 @@ func TestQualityHistoryEvaluatesTTFTPerWindow(t *testing.T) {
 	}
 }
 
+func TestGroupMoveClearsPersistedQualityHistory(t *testing.T) {
+	e, c, store, now, add, _ := setupHTTPQuality(t, .9, 1000)
+	add(20, now.Add(time.Minute), "healthy", "a", "stream")
+	e.Cycle(context.Background(), now.Add(time.Minute))
+	before := readQualityHistory(context.Background(), store, c, &AccountStatus{ID: 7}, ledgerOf(t, store).SamplingSince)
+	if before == nil || len(before.History) != 1 {
+		t.Fatalf("setup did not persist a quality window: %+v", before)
+	}
+	c.AccountSettings[0].Group = "good"
+	if err := e.Apply(c); err != nil {
+		t.Fatal(err)
+	}
+	e.Cycle(context.Background(), now.Add(2*time.Minute))
+	after := readQualityHistory(context.Background(), store, c, &AccountStatus{ID: 7}, ledgerOf(t, store).SamplingSince)
+	if after == nil || len(after.History) != 0 || after.LastSample != "" {
+		t.Fatalf("group move did not clear quality history: %+v", after)
+	}
+}
+
+func TestGroupMoveToAlwaysOnClearsPersistedQualityHistory(t *testing.T) {
+	e, c, store, now, add, _ := setupHTTPQuality(t, .9, 1000)
+	add(20, now.Add(time.Minute), "healthy", "a", "stream")
+	e.Cycle(context.Background(), now.Add(time.Minute))
+	before := readQualityHistory(context.Background(), store, c, &AccountStatus{ID: 7}, ledgerOf(t, store).SamplingSince)
+	if before == nil || len(before.History) != 1 {
+		t.Fatalf("setup did not persist a quality window: %+v", before)
+	}
+	c.AccountSettings[0].Group = "always_on"
+	if err := e.Apply(c); err != nil {
+		t.Fatal(err)
+	}
+	e.Cycle(context.Background(), now.Add(2*time.Minute))
+	after := readQualityHistory(context.Background(), store, c, &AccountStatus{ID: 7}, ledgerOf(t, store).SamplingSince)
+	if after == nil || len(after.History) != 0 || after.LastSample != "" {
+		t.Fatalf("move to always-on retained the previous group's quality history: %+v", after)
+	}
+}
+
+func TestGroupMoveDoesNotPersistPolicyWhenHistoryClearFails(t *testing.T) {
+	e, c, store, now, add, _ := setupHTTPQuality(t, .9, 1000)
+	add(20, now.Add(time.Minute), "healthy", "a", "stream")
+	e.Cycle(context.Background(), now.Add(time.Minute))
+	before := ledgerOf(t, store)
+	if before.Records["7"] == nil {
+		t.Fatal("setup did not persist account ownership")
+	}
+	oldGroup := before.Records["7"].Group
+	store.historyWriteError = true
+	c.AccountSettings[0].Group = "always_on"
+	if err := e.Apply(c); err != nil {
+		t.Fatal(err)
+	}
+	e.Cycle(context.Background(), now.Add(2*time.Minute))
+	after := ledgerOf(t, store)
+	status := e.Snapshot()
+	if after.Records["7"].Group != oldGroup || len(status.Accounts) == 0 || !status.Accounts[0].Schedulable || status.Mode != "error" {
+		t.Fatalf("group change continued after its history reset failed: old=%s new=%s status=%+v", oldGroup, after.Records["7"].Group, status)
+	}
+}
+
 func TestInstantEvictionUsesFiveRequestRollingWindow(t *testing.T) {
 	rule := config.Defaults().GroupRules["general"]
 	window := &adminapi.QualityWindow{Recent: []adminapi.QualitySample{
@@ -151,6 +211,12 @@ func TestInstantEvictionUsesFiveRequestRollingWindow(t *testing.T) {
 	if failed, reason := instantEviction(window, rule); !failed || !strings.Contains(reason, "首字") {
 		t.Fatalf("three long-TTFT hits in five requests were not evicted: %t %q", failed, reason)
 	}
+	_, _, samples := instantEvictionWithSamples(window, rule)
+	snapshot := qualitySampleSnapshots(samples)
+	if len(snapshot) != 5 || snapshot[0].FirstTokenMs == nil || *snapshot[0].FirstTokenMs != 61000 ||
+		snapshot[0].CacheRatio != .9 {
+		t.Fatalf("eviction diagnostic samples do not preserve the triggering window: %+v", snapshot)
+	}
 }
 
 func ptrInt64(value int64) *int64 { return &value }
@@ -166,13 +232,13 @@ func TestInstantEvictionIncludesNewlyClosedWindowsWithoutRepeatingTheHold(t *tes
 	item := &managedAccount{record: &ActionRecord{},
 		row:            AccountStatus{quality: &adminapi.QualityWindow{WindowKnown: true}},
 		qualityWindows: []adminapi.QualityWindow{window}}
-	sample, reason := freshInstantEviction(item, rule)
+	sample, reason, _ := freshInstantEviction(item, rule)
 	if sample != window.LastSample || !strings.Contains(reason, "缓存") {
 		t.Fatalf("a hit in a window that closed this poll was lost: %q %q", sample, reason)
 	}
 	item.record.FailureKind = "quality"
 	item.record.LastBadSample = sample
-	if sample, _ := freshInstantEviction(item, rule); sample != "" {
+	if sample, _, _ := freshInstantEviction(item, rule); sample != "" {
 		t.Fatal("the same held account sample triggered another failure")
 	}
 }

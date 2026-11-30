@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,61 @@ import (
 	"sub2api.local/cache-manager/internal/adminapi"
 	"sub2api.local/cache-manager/internal/config"
 )
+
+func TestLogEventKeepsLatest300(t *testing.T) {
+	ledger := &Ledger{Events: []Event{}}
+	start := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
+	for index := 0; index < 301; index++ {
+		logEvent(ledger, int64(index), "账号", "priority", fmt.Sprintf("操作 %d", index), start.Add(time.Duration(index)*time.Second))
+	}
+	if len(ledger.Events) != 300 || ledger.Events[0].Message != "操作 1" || ledger.Events[299].Message != "操作 300" {
+		t.Fatalf("event retention did not keep the latest 300 records: count=%d first=%q last=%q",
+			len(ledger.Events), ledger.Events[0].Message, ledger.Events[len(ledger.Events)-1].Message)
+	}
+}
+
+func TestRecoveryFailureClassification(t *testing.T) {
+	for reason, want := range map[string]string{
+		"管理 API 权限不足：当前密钥未开放此操作": "permission",
+		"质量窗口样本不足":               "quality_window",
+		"检测到人工修改":                "manual",
+		"宿主限流尚未恢复":               "host",
+		"其他错误":                   "unknown",
+	} {
+		kind := "quality"
+		if reason == "宿主限流尚未恢复" {
+			kind = "temporary"
+		}
+		if got := recoveryFailureKind(kind, reason); got != want {
+			t.Fatalf("recoveryFailureKind(%q) = %q, want %q", reason, got, want)
+		}
+	}
+}
+
+func TestConfigAuditCapturesEffectiveRuleChanges(t *testing.T) {
+	previous, current := config.Defaults(), config.Defaults()
+	current.PollSeconds = 90
+	current.Rule.QualityGrades.Healthy.MaxFirstTokenMs = 7000
+	current.GroupPriorities["excellent"] = 4
+	entry := configAuditChanges(previous, current, "executor-1", time.Now().UTC())
+	if entry == nil {
+		t.Fatal("configuration changes produced no audit entry")
+	}
+	foundPoll, foundGrade, foundPriority := false, false, false
+	for _, change := range entry.Changes {
+		switch {
+		case change.Field == "采集间隔" && change.Before == "60" && change.After == "90":
+			foundPoll = true
+		case change.Field == "优秀" && strings.Contains(change.After, "7000ms"):
+			foundGrade = true
+		case strings.Contains(change.Scope, "excellent") && change.Field == "优先级" && change.After == "4":
+			foundPriority = true
+		}
+	}
+	if !foundPoll || !foundGrade || !foundPriority {
+		t.Fatalf("audit omitted effective changes: %+v", entry.Changes)
+	}
+}
 
 type memoryStore struct {
 	raw               []byte
@@ -588,6 +644,52 @@ func TestFallbackCandidateUsesConfiguredGroupAndAccountOrder(t *testing.T) {
 	}
 	if got = fallbackCandidate(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{}, ledger, now.Add(time.Minute)); got == nil || got.account.ID != 13 {
 		t.Fatalf("second fallback was not released after the first entered backoff: got=%+v", got)
+	}
+}
+
+func TestFallbackPendingOnOnePlatformDoesNotBlockAnother(t *testing.T) {
+	now := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
+	hold := now.Add(time.Hour)
+	rate := 1.0
+	makeCandidate := func(id int64, platform string, pending, fault bool, readError string) *managedAccount {
+		return &managedAccount{
+			account:  adminapi.Account{ID: id, Platform: platform, Type: "apikey", Status: "active"},
+			row:      AccountStatus{ID: id, Platform: platform, EffectiveRate: &rate, Error: readError},
+			setting:  config.AccountSetting{AccountID: id, Group: "general", Fallback: true},
+			selected: true, readOK: true,
+			record: &ActionRecord{AccountID: id, Platform: platform, Phase: "active", FailureKind: "quality",
+				HoldUntil: &hold, FallbackPending: pending, AccountFault: fault},
+		}
+	}
+	items := []*managedAccount{
+		makeCandidate(1, "platform-a", true, true, "read failed"),
+		makeCandidate(2, "platform-a", false, false, ""),
+		makeCandidate(3, "platform-b", false, false, ""),
+	}
+	got := fallbackCandidate(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{},
+		&Ledger{FallbackAttempts: map[string]int{}, FallbackAttempted: map[string][]int64{}}, now)
+	if got == nil || got.account.ID != 3 {
+		t.Fatalf("pending fallback on platform A blocked platform B: got=%+v", got)
+	}
+}
+
+func TestSwitchCountExpiresIndependentlyOfTimeline(t *testing.T) {
+	start := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
+	item := func(id int64) *managedAccount {
+		return &managedAccount{selected: true, readOK: true, setting: config.AccountSetting{Group: "general"},
+			account: adminapi.Account{ID: id, Platform: "openai", Type: "apikey", Status: "active"},
+			row:     AccountStatus{ID: id, Priority: int(id), Schedulable: true}}
+	}
+	tracker := switchTracker{}
+	unknown := map[string]bool{}
+	if timeline, count := tracker.observe(start, []*managedAccount{item(1)}, unknown, 15, start); len(timeline) != 0 || count != 0 {
+		t.Fatalf("initial winner counted as a switch: timeline=%d count=%d", len(timeline), count)
+	}
+	if timeline, count := tracker.observe(start, []*managedAccount{item(2)}, unknown, 15, start.Add(time.Minute)); len(timeline) != 1 || count != 1 {
+		t.Fatalf("confirmed winner change was not counted: timeline=%d count=%d", len(timeline), count)
+	}
+	if timeline, count := tracker.observe(start, []*managedAccount{item(2)}, unknown, 15, start.Add(17*time.Minute)); len(timeline) != 1 || count != 0 {
+		t.Fatalf("expired switch remained in the window count: timeline=%d count=%d", len(timeline), count)
 	}
 }
 

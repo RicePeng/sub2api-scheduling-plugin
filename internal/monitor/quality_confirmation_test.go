@@ -36,6 +36,9 @@ func TestHTTPRegularQualityConfirmsDistinctConsecutiveWindowsWithoutDwell(t *tes
 				if r.FailureCount != 1 || r.FailureKind != "quality" || row.Schedulable || r.HoldUntil == nil {
 					t.Fatalf("second distinct abnormal window did not trigger an immediate hold: row=%+v record=%+v", row, r)
 				}
+				if r.RecoveryFailureKind != "quality_window" {
+					t.Fatalf("quality failure was not classified for recovery diagnostics: %+v", r)
+				}
 			} else if r.BadWindows != 1 || r.FailureCount != 0 || !row.Schedulable {
 				t.Fatalf("intervening window did not break the abnormal streak: row=%+v record=%+v", row, r)
 			}

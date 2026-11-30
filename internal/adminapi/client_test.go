@@ -410,6 +410,53 @@ func TestRecentQualityEvictionUsesNewestFiveRequestWindow(t *testing.T) {
 	}
 }
 
+func TestRecentUsageCountsHostProvidedHTTPErrors(t *testing.T) {
+	now := time.Now().UTC()
+	handler := func(status int) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"items": []map[string]any{{"id": int64(1), "account_id": int64(7), "model": "m",
+					"request_type": "stream", "created_at": now.Add(-time.Minute), "input_tokens": 50000,
+					"cache_creation_tokens": 0, "cache_read_tokens": 40000, "http_status": status, "is_error": status >= 500}},
+				"page": 1, "page_size": 100, "pages": 1}})
+		})
+	}
+	for _, test := range []struct {
+		name       string
+		handler    http.Handler
+		available  bool
+		errorCount int
+	}{
+		{"host reports 502", handler(502), true, 1},
+		{"host reports 200", handler(200), true, 0},
+		{"host omits status", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"items": []map[string]any{{"id": int64(1), "account_id": int64(7), "model": "m",
+					"request_type": "stream", "created_at": now.Add(-time.Minute), "input_tokens": 50000,
+					"cache_creation_tokens": 0, "cache_read_tokens": 40000}},
+				"page": 1, "page_size": 100, "pages": 1}})
+		}), false, 0},
+		{"host reports only one signal", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"items": []map[string]any{{"id": int64(1), "account_id": int64(7), "model": "m",
+					"request_type": "stream", "created_at": now.Add(-time.Minute), "input_tokens": 50000,
+					"cache_creation_tokens": 0, "cache_read_tokens": 40000, "http_status": 502}},
+				"page": 1, "page_size": 100, "pages": 1}})
+		}), false, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(test.handler)
+			defer server.Close()
+			client := New(server.URL, "test-key", time.Second)
+			defer client.Close()
+			window, err := client.RecentUsageSince(context.Background(), 7, time.Time{}, now, 40000)
+			if err != nil || window.ErrorMetricsAvailable != test.available || window.ErrorRequests != test.errorCount {
+				t.Fatalf("unexpected HTTP error metrics: available=%t count=%d err=%v", window.ErrorMetricsAvailable, window.ErrorRequests, err)
+			}
+		})
+	}
+}
+
 func TestRecentUsageCapacityFilterCountsWithinEachWindow(t *testing.T) {
 	now := time.Now().UTC()
 	makeRow := func(id int64, model, requestType string, capacity int64) Usage {

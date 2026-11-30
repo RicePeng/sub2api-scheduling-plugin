@@ -102,17 +102,62 @@
     const a = { type: 'apikey', status: 'active', schedulable: true, read_ok: true, priority: 5, group: 'temporary', state: 'ready',
       rate_mode: 'upstream', fixed_rate: null, account_rate: 1, upstream_rate: null, requests: 20,
       cache_ratio: .78, complete: true, average_first_token_ms: 850, first_token_samples: 20 };
-    window.mock.snapshot = { ...window.mock.snapshot, version: '0.1.2-Beta1', mode: 'monitoring', accounts: [
+    window.mock.snapshot = { ...window.mock.snapshot, version: '0.1.2-Beta1', mode: 'monitoring',
+      metrics: { window_minutes: 15, switch_count: 3, recovery_failures: 2, temporary_failures: 1,
+        fallback_triggered: true, fallback_count: 1, abnormal_accounts: 1, callable_accounts: 1,
+        managed_accounts: 2, abnormal_ratio: .5, trend: 'degrading', history: [
+          { time: new Date().toISOString(), switch_count: 3, recovery_failures: 2, temporary_failures: 1,
+            abnormal_accounts: 1, callable_accounts: 1 }] },
+      switch_timeline: [{ time: new Date().toISOString(), platform: 'openai', previous_account_id: 2082,
+        previous_name: '备用 API Key', selected_account_id: 2081, selected_name: '主力 API Key',
+        reason: '备用 API Key 宿主不可用；主力 API Key 接管', duration_ms: 42 }],
+      config_audit: [{ time: new Date().toISOString(), executor: 'test-executor-01', changes: [
+        { scope: '调度组 excellent', field: '优先级', before: '6', after: '7' }] }], accounts: [
       { ...a, id: 2081, name: '主力 API Key', platform: 'openai', upstream_rate: 1.3, base_url: 'https://relay.example.com/v1' },
       { ...a, id: 2082, name: '备用 API Key', platform: 'openai', group: 'good', state: 'unavailable', schedulable: false,
         effective_rate: 1,
         availability_reason: '账号过载至 2026-11-18T07:00:00Z', reason: '账号过载至 2026-11-18T07:00:00Z', requests: 0, cache_ratio: null, average_first_token_ms: null, first_token_samples: 14 },
       { ...a, id: 2083, name: 'Claude API Key', platform: 'anthropic' }],
-      events: Array.from({ length: 21 }, (_, i) => ({ time: '2026-11-18T06:45:00Z', account_id: 2081,
-        account_name: '主力 API Key', action: 'priority', message: `操作 ${i}` })) };
+      events: [
+        ...Array.from({ length: 31 }, (_, i) => ({ time: '2026-11-18T06:45:00Z', account_id: 2081,
+          account_name: '主力 API Key', action: 'priority', message: `操作 ${i}` })),
+        ...Array.from({ length: 9 }, (_, i) => ({ time: '2026-11-18T06:46:00Z', account_id: 2082,
+          account_name: '备用 API Key', action: 'priority', message: `备用操作 ${i}` }))] };
   });
   await poll();
   await ui.locator('#top-version').getByText('v0.1.2-Beta1', { exact: true }).waitFor();
+  assert(await ui.locator('#overview-switches').innerText() === '3' &&
+    (await ui.locator('#overview-switches').getAttribute('title')).includes('15 分钟') &&
+    await ui.locator('#overview-recovery-failures').innerText() === '2' &&
+    await ui.locator('#overview-temporary-failures').innerText() === '1' &&
+    await ui.locator('#overview-fallback-count').innerText() === '1' &&
+    await ui.locator('#overview-abnormal-ratio').innerText() === '50%' &&
+    await ui.locator('#overview-state').innerText() === '退化',
+    'overview shows one unified run state plus switching, recovery, temporary, fallback and abnormal metrics');
+  assert(await ui.locator('#monitoring-timeline-list > li').count() === 1 &&
+    (await ui.locator('#monitoring-timeline-list').innerText()).includes('备用 API Key → 主力 API Key') &&
+    (await ui.locator('#monitoring-timeline-list').innerText()).includes('42 ms'),
+    'scheduling timeline explains the confirmed winner change and cycle duration');
+  assert(await ui.locator('#monitoring-trend-list > li').count() === 4 &&
+    await ui.locator('#monitoring-trend-list .monitoring-trend-icon').count() === 4 &&
+    await ui.locator('#monitoring-trend-list svg.monitoring-trend-chart').count() === 4 &&
+    (await ui.locator('#monitoring-trend-list').innerText()).includes('窗口切换') &&
+    (await ui.locator('#monitoring-trend-list').innerText()).includes('异常账号'),
+    'monitoring trend renders metric icons, current values and mini charts');
+  assert(await ui.locator('#overview-state').evaluate((node) => {
+    return getComputedStyle(node).whiteSpace === 'nowrap' && node.scrollWidth <= node.clientWidth + 1;
+  }), 'run state label does not wrap');
+  assert(await ui.locator('#overview-abnormal-ratio').evaluate((node) => {
+    return node.getBoundingClientRect().height <= parseFloat(getComputedStyle(node).lineHeight) * 1.3;
+  }), 'percentage metric stays on a single line');
+  assert(await ui.locator('#monitoring-trend-list > li').first().evaluate((node) => {
+    const box = node.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && node.querySelector('.monitoring-trend-value')?.textContent === '3';
+  }), 'trend card shows a stable icon/value layout');
+  assert(await ui.locator('#audit-list .audit-entry').count() === 1 &&
+    (await ui.locator('#audit-list').innerText()).includes('调度组 excellent / 优先级') &&
+    (await ui.locator('#audit-list').innerText()).includes('6 → 7'),
+    'configuration audit displays before and after values');
   await ui.locator('#platform-select').selectOption('openai');
   await row('2081').getByText('主力 API Key', { exact: true }).waitFor();
   assert(await row('2081').locator('.account-base-url').getAttribute('href') === 'https://relay.example.com/v1' &&
@@ -129,6 +174,13 @@
   assert((await monitor.locator('.monitor-table thead').first().innerText()).includes('调度情况'), 'monitor has an explicit scheduling column');
   assert(await ui.locator('#manual-poll').isDisabled() && await ui.locator('#monitor-countdown').innerText() === '未启用请求', 'manual collection is disabled while monitoring is off');
   assert(await monitor.locator('.monitor-group-card').count() === 2 && await monitor.locator('.exception-area').count() === 2, 'only populated call groups render, including an unavailable-only group');
+  assert(await monitor.locator('.exception-area').evaluateAll((nodes) => nodes.every((node) => {
+    const heading = node.querySelector('.exception-heading strong');
+    const icon = node.querySelector('.exception-alert-icon');
+    const count = node.querySelector('.exception-count');
+    return heading?.textContent === '不可调用区' && Boolean(icon) && Boolean(count) &&
+      count.textContent === String(node.querySelectorAll('.exception-row').length);
+  })), 'unavailable area exposes a consistent alert icon, heading and count');
   assert(await ui.locator('#overview-total').innerText() === '2' && await ui.locator('#monitor-empty').isHidden(), 'monitor counts the displayed groups');
   assert((await monitor.locator('[data-monitor-account-id="2082"] .rate-pair.default').innerText()).replace(/\s/g, '') === '上游不支持默认1.0×', 'missing upstream snapshot explicitly identifies the default fallback');
   assert(!(await monitor.innerText()).match(/850ms|14 \/ 20|78%|采样 20/), 'disabled monitor hides old usage');
@@ -141,9 +193,14 @@
   assert(await ui.locator('#runtime-detail-dialog').isVisible() && await ui.locator('#account-dialog').isHidden(), 'runtime details use a separate dialog');
   assert((await ui.locator('#runtime-detail-host').innerText()).includes('未启用管理') && !(await ui.locator('#runtime-detail-reason').innerText()).includes('账号过载至'), 'disabled details do not retain the previous runtime diagnosis');
   assert(await ui.locator('#runtime-detail-cache').innerText() === '未采集' && await ui.locator('#runtime-detail-ttft').innerText() === '未采集', 'disabled details hide old metrics');
+  await ui.locator('[data-close-runtime]').last().click();
+  await ui.locator('#platform-select').selectOption('anthropic');
+  await row('2083').waitFor();
+  await monitorButton('2083').click();
   assert(await ui.locator('#runtime-account-events > li').count() === 0 &&
     await ui.locator('#runtime-account-events-empty').isVisible(), 'an account with no operation records shows an explicit empty state');
   await ui.locator('[data-close-runtime]').last().click();
+  await ui.locator('#platform-select').selectOption('openai');
   await page.evaluate(() => {
     Object.assign(window.mock.snapshot.accounts[1], { state: 'observing', schedulable: true, availability_reason: '', reason: '' });
   });
@@ -310,9 +367,11 @@
   assert((await ui.locator('#automation-toggle').innerText()) === '停止监控', 'explicit stop-monitor label');
   assert(await ui.locator('#save-rules').isDisabled() && await ui.locator('#reset-rules').isDisabled() && await field('excellent', 'priority').isDisabled(), 'save, restore defaults and parameters lock while automation is enabled');
   assert((await tokenFields.evaluateAll((inputs) => inputs.map((input) => input.disabled))).every(Boolean), 'all token thresholds lock while monitoring runs');
-  assert(await ui.locator('#new-account-id').isDisabled() && await row('2081').locator('.row-edit').isDisabled(), 'account edits lock while automation is enabled');
+  assert(!(await ui.locator('#new-account-id').isDisabled()) &&
+    await ui.locator('#add-account-button').isEnabled() &&
+    !(await row('2081').locator('.row-edit').isDisabled()), 'account additions and edits remain available while automation is enabled');
   assert(await ui.locator('#save-config').isDisabled() && await ui.locator('#admin-url').isDisabled(), 'connection settings lock while automation is enabled');
-  assert(await row('2081').evaluate((node) => node.draggable === false), 'account group movement locks while automation is enabled');
+  assert(await row('2081').evaluate((node) => node.draggable === true), 'account group movement remains available while automation is enabled');
   assert(await row('2081').locator('.row-schedule').isDisabled(), 'stop-call configuration locks while automation is enabled');
   assert(await field('excellent', 'elite-cache-minimum').isDisabled() && await field('excellent', 'elite-ttft-maximum').isDisabled(), 'exclusive settings lock while running');
   assert(!(await monitor.innerText()).includes('850ms'), 'old monitoring snapshot stays hidden after enable');
@@ -331,6 +390,25 @@
   assert(await schedule('2084').innerText() === '调度中' && await monitorButton('2084').innerText() === '可调用', 'always-on and ordinary winner run together');
   assert(await schedule('2081').innerText() === '调度中' && await schedule('2081').evaluate((node) => getComputedStyle(node).color) === 'rgb(20, 119, 95)', 'current scheduling is shown in green');
   assert(!(await ui.locator('#manual-poll').isDisabled()), 'manual collection becomes available in the new session');
+  assert(await monitor.locator('tr.monitor-history-row[data-history-account-id="2081"]').count() === 0,
+    'account history is empty before moving a live account');
+  await row('2081').locator('.row-edit').click();
+  await ui.locator('#edit-group').selectOption('general');
+  await save(() => ui.locator('#edit-save-button').click());
+  await ui.locator('#account-dialog').waitFor({ state: 'hidden' });
+  const movedConfig = await saved();
+  await poll();
+  assert(movedConfig.account_settings.find((setting) => setting.account_id === 2081)?.group === 'general' &&
+    await ui.locator('[data-group-id="general"] [data-account-id="2081"]').count() === 1,
+    'live account can be moved to another group without stopping monitoring');
+  assert(movedConfig.automation_enabled, 'moving an account does not stop monitoring');
+  await ui.locator('#new-account-id').fill('2085');
+  await save(() => ui.locator('#add-account-button').click());
+  await page.evaluate(() => window.mock.snapshot.accounts.push({ ...window.mock.snapshot.accounts[0], id: 2085,
+    name: '新增 API Key', platform: 'openai', group: 'temporary', state: 'observing' }));
+  await poll();
+  assert((await saved()).account_ids.includes(2085) && await row('2085').count() === 1,
+    'new account can be added while automation is enabled');
   const beforeCountdown = await ui.locator('#monitor-countdown').innerText();
   const beforeManual = await page.evaluate(() => ({ tests: window.mock.requests.filter((r) => r.type === 'config.test').length,
     saves: window.mock.requests.filter((r) => r.type === 'config.save').length,
@@ -373,7 +451,7 @@
       availability_reason: '账号过载至 2026-11-19T11:05:00Z', reason: '账号过载至 2026-11-19T11:05:00Z' });
   });
   await poll();
-  assert(await row('2082').count() === 1 && await row('2082').locator('.row-edit').isDisabled(), 'host-unavailable account remains listed and locked during monitoring');
+  assert(await row('2082').count() === 1 && !(await row('2082').locator('.row-edit').isDisabled()), 'host-unavailable account remains listed and editable during monitoring');
   assert(await unavailable('reserve').locator('.exception-row[data-monitor-account-id="2082"]').count() === 1 && await monitorButton('2082').evaluate((node) => node.classList.contains('unavailable')), 'running host-unavailable state remains visible in account monitoring');
   assert(await schedule('2082').innerText() === '未调度' && await schedule('2082').evaluate((node) => getComputedStyle(node).color) === 'rgb(105, 118, 110)', 'closed scheduling is shown in gray in the unavailable list');
   assert((await unavailable('reserve').locator('thead').innerText()).includes('调度情况'), 'unavailable lists also have a scheduling column');
@@ -430,11 +508,18 @@
       status_since: since, failure_kind: 'quality', failure_count: 5, temporary_failures: 1,
       recovery_attempts: 4, recovery_failures: 3, last_failure_at: since, last_recovery_attempt_at: previous,
       next_retry_at: new Date(Date.now() + 600000).toISOString(), degradation_level: 2,
+      recovery_failure_kind: 'quality_window', recovery_failure_at: since,
       quality_bad_windows: 2, quality_good_windows: 0, quality_scan_limit_reached: true, error_metrics_available: false,
       quality_sampling: { window_known: true, requests: 6, first_token_samples: 6,
         cache_ratio: null, average_first_token_ms: null, bad_windows: 2, good_windows: 0,
         min_input_tokens: 40000, excluded_small_requests: 2, excluded_unknown_requests: 1,
+        input_tokens: 120000, output_tokens: 18000, cache_creation_tokens: 4000,
+        cache_read_tokens: 90000, total_cost: .08, actual_cost: .06, duration_ms: 9000, duration_samples: 6,
         last_evaluated_at: since, reason: '缓存命中低于下限',
+        instant_trigger: 'TTFT above 60000 ms hit 3/5', instant_samples: [
+          { cache_ratio: .62, first_token_ms: 61000 }, { cache_ratio: .64, first_token_ms: 62000 },
+          { cache_ratio: .66, first_token_ms: 63000 }, { cache_ratio: .61, first_token_ms: 64000 },
+          { cache_ratio: .63, first_token_ms: 65000 }],
         models: [
           { model: 'gpt-fixture', request_type: 'stream', requests: 4, cache_ratio: .8, average_first_token_ms: 810, first_token_samples: 4 },
           { model: 'other-model-fixture', request_type: 'sync', requests: 2, cache_ratio: .6, average_first_token_ms: 840, first_token_samples: 2 },
@@ -442,9 +527,12 @@
         history: [
           window.qualityWindow(at(-60), { cache_ratio: .451, average_first_token_ms: 902, excluded_small_requests: 4,
             excluded_unknown_requests: 1, result: 'abnormal', reason: '账号窗口整体缓存过低', models: [
-              { model: 'gpt-fixture', request_type: 'stream', requests: 12, cache_ratio: .4, average_first_token_ms: 900, first_token_samples: 12 },
+              { model: 'gpt-fixture', request_type: 'stream', requests: 12, cache_ratio: .4, average_first_token_ms: 900, first_token_samples: 12,
+                input_tokens: 240000, output_tokens: 60000, cache_creation_tokens: 6000, cache_read_tokens: 180000,
+                total_cost: .24, actual_cost: .2, duration_ms: 18000, duration_samples: 12 },
               { model: 'other-model-fixture', request_type: 'sync', requests: 8, cache_ratio: .7, average_first_token_ms: 906, first_token_samples: 8 },
-            ] }),
+            ], input_tokens: 400000, output_tokens: 120000, cache_creation_tokens: 10000, cache_read_tokens: 300000,
+            total_cost: .42, actual_cost: .37, duration_ms: 32000, duration_samples: 20 }),
           window.qualityWindow(at(-280), { cache_ratio: .733, average_first_token_ms: null,
             first_token_samples: 4, result: 'unknown', reason: '账号窗口首字样本不足', models: [
               { model: '<img src=x onerror=alert(1)> ui-secret-canary', request_type: 'stream', requests: 20,
@@ -470,6 +558,11 @@
   await poll();
   await unavailable('general').locator('.exception-row.recoverable[data-monitor-account-id="2081"]').waitFor();
   await unavailable('reserve').locator('.exception-row.manual[data-monitor-account-id="2082"]').waitFor();
+  assert(await unavailable('general').evaluate((node) => node.classList.contains('has-exceptions') &&
+    getComputedStyle(node).boxShadow.includes('rgb(191, 81, 70)') &&
+    getComputedStyle(node.querySelector('.exception-alert-icon')).backgroundColor === 'rgb(167, 68, 57)' &&
+    getComputedStyle(node.querySelector('.exception-count')).backgroundColor === 'rgb(167, 68, 57)'),
+    'unavailable area with accounts uses strong alert border, icon and count');
   const yellow = 'rgb(150, 101, 21)';
   assert(await unavailable('reserve').locator('.exception-row.manual').evaluate((node) => getComputedStyle(node).backgroundColor) === 'rgb(255, 251, 235)' &&
     await monitorButton('2082').evaluate((node) => getComputedStyle(node).color) === yellow, 'manual area and account status use yellow');
@@ -480,7 +573,7 @@
     !(await unavailable('reserve').innerText()).includes('运行监控后检测到宿主'), 'unavailable rows use recovery/manual status labels without repeating the full explanation');
   assert((await unavailable('reserve').locator('.monitor-identity').innerText()).startsWith('备用 API Key\nID 2082 ·') &&
     (await unavailable('reserve').locator('thead th').allTextContents()).join('|') === '账号|采用倍率|调度情况|当前进度|缓存比例|平均首字时间|运行状态', 'unavailable rows reuse the current and period layout');
-  assert(await row('2081').locator('.row-edit').isDisabled() && await row('2082').locator('.row-schedule').isDisabled(), 'exception account settings stay locked while running');
+  assert(!(await row('2081').locator('.row-edit').isDisabled()) && await row('2082').locator('.row-schedule').isDisabled(), 'account configuration stays editable while stop-call remains locked during monitoring');
   assert(await monitorRow('2081').count() === 1 && await monitorRow('2081').evaluate((node) =>
     node.classList.contains('monitor-window-row') && node.cells.length === 7),
   'current and previous rows share one identity, rate, schedule and state');
@@ -557,9 +650,12 @@
       history: [
         window.qualityWindow(at(-60), { cache_ratio: .451, average_first_token_ms: 902, excluded_small_requests: 4,
           excluded_unknown_requests: 1, result: 'abnormal', reason: '账号窗口整体缓存过低', models: [
-            { model: 'gpt-fixture', request_type: 'stream', requests: 12, cache_ratio: .4, average_first_token_ms: 900, first_token_samples: 12 },
+            { model: 'gpt-fixture', request_type: 'stream', requests: 12, cache_ratio: .4, average_first_token_ms: 900, first_token_samples: 12,
+              input_tokens: 240000, output_tokens: 60000, cache_creation_tokens: 6000, cache_read_tokens: 180000,
+              total_cost: .24, actual_cost: .2, duration_ms: 18000, duration_samples: 12 },
             { model: 'other-model-fixture', request_type: 'sync', requests: 8, cache_ratio: .7, average_first_token_ms: 906, first_token_samples: 8 },
-          ] }),
+          ], input_tokens: 400000, output_tokens: 120000, cache_creation_tokens: 10000, cache_read_tokens: 300000,
+          total_cost: .42, actual_cost: .37, duration_ms: 32000, duration_samples: 20 }),
         window.qualityWindow(at(-280), { cache_ratio: .733, average_first_token_ms: null, first_token_samples: 4,
           result: 'unknown', reason: '账号窗口首字样本不足', models: [
             { model: '<img src=x onerror=alert(1)> ui-secret-canary', request_type: 'stream', requests: 20,
@@ -584,17 +680,36 @@
   'one real always-on window is shown with no padded history or quality pause');
   await monitorButton('2081').click();
   const detail = (field) => ui.locator(`#runtime-detail-${field}`).innerText();
-  const accountEvents = ui.locator('#runtime-account-events > li');
+  let accountEvents = ui.locator('#runtime-account-events > li');
   const firstCompletedWindow = await ui.locator('#runtime-quality-windows > li').first().elementHandle();
-  assert(await accountEvents.count() === 5 &&
-    JSON.stringify(await accountEvents.locator('p').allTextContents()) === JSON.stringify(['操作 20', '操作 19', '操作 18', '操作 17', '操作 16']) &&
-    await ui.locator('#runtime-account-events-empty').isHidden(), 'account details show only the latest five operations, newest first');
+  assert(await accountEvents.count() === 10 &&
+    JSON.stringify(await accountEvents.locator('p').allTextContents()) === JSON.stringify(
+      ['操作 30', '操作 29', '操作 28', '操作 27', '操作 26', '操作 25', '操作 24', '操作 23', '操作 22', '操作 21']) &&
+    await ui.locator('#runtime-account-events-page-label').innerText() === '共 30 条' &&
+    await ui.locator('#runtime-account-events-page').innerText() === '第 1 / 3 页' &&
+    await ui.locator('#runtime-account-events-empty').isHidden(), 'account details paginate the latest 30 operations, newest first');
+  assert(!(await ui.locator('#runtime-instant-reason').innerText()).includes('TTFT above 60000 ms hit 3/5'),
+    'instant-eviction snapshot reflects the current rolling samples rather than stale prior trigger text');
+  await ui.locator('#runtime-account-events-next').click();
+  assert(await ui.locator('#runtime-account-events-page').innerText() === '第 2 / 3 页' &&
+    await accountEvents.count() === 10 &&
+    await accountEvents.first().locator('p').innerText() === '操作 20', 'account operation pagination advances to the second page');
+  await ui.locator('#runtime-account-events-next').click();
+  assert(await ui.locator('#runtime-account-events-page').innerText() === '第 3 / 3 页' &&
+    await accountEvents.count() === 10 &&
+    await accountEvents.first().locator('p').innerText() === '操作 10' &&
+    await ui.locator('#runtime-account-events-next').isDisabled(), 'account operation pagination ends at the third page');
+  await ui.locator('#runtime-account-events-prev').click();
+  await ui.locator('#runtime-account-events-prev').click();
+  assert(await ui.locator('#runtime-account-events-page').innerText() === '第 1 / 3 页', 'account operation pagination returns to the first page');
   await page.evaluate(() => window.mock.snapshot.events.push(
     { time: new Date().toISOString(), account_id: '2081', action: 'recovery_trial', message: 'ui-secret-canary <em>按原组优先级恢复</em>' },
-    { time: new Date().toISOString(), account_id: 2082, action: 'paused', message: '其他账号的操作' }
+    { time: new Date().toISOString(), account_id: 2082, action: 'paused', message: '其他账号的操作', category: 'recovery' }
   ));
   await poll();
-  assert(await accountEvents.count() === 5 &&
+  accountEvents = ui.locator('#runtime-account-events > li');
+  assert(await accountEvents.count() === 10 &&
+    await ui.locator('#runtime-account-events-page-label').innerText() === '共 30 条' &&
     await accountEvents.first().locator('.event-action').innerText() === '恢复试运行' &&
     await accountEvents.first().locator('p').innerText() === '[密钥已隐藏] <em>按原组优先级恢复</em>' &&
     (await accountEvents.first().locator('time').innerText()) !== '—' &&
@@ -603,12 +718,14 @@
     'open account details refresh their own operation time, localized action and safe reason without mixing other accounts');
   assert(await firstCompletedWindow.evaluate((node) => node.isConnected) && !await originalEvent.evaluate((node) => node.isConnected),
     'event-only changes rebuild the event rows but retain the open account quality windows');
-  await ui.locator('#event-rows').getByText('备用 API Key · ID 2082', { exact: true }).waitFor({ state: 'attached' });
-  checks.push('latest five account operations, empty state, live updates and safe display');
+  await ui.locator('#event-rows').getByText('备用 API Key · ID 2082', { exact: true }).first().waitFor({ state: 'attached' });
+  checks.push('latest 30 paginated account operations, empty state, live updates and safe display');
   assert((await detail('recovery')).includes('按原组优先级试运行') && (await detail('next-retry')).includes('本次等待 10 分'), 'paused account shows the next retry and actual wait duration');
   assert(await detail('failure-kind') === '质量异常' && await detail('failure-counts') === '5 / 1' && await detail('recovery-counts') === '4 / 3', 'failure and recovery counts are separate');
   assert(await detail('priority') === '当前 8 · 配置 8' && (await detail('degradation')).includes('2 级 · 仅影响重试间隔，不改组或优先级'), 'backoff tier does not change priority');
-  assert(await detail('error-requests') === '宿主暂不提供，不能统计502', 'missing host metrics are not counted as zero');
+  assert(await detail('error-requests') === '宿主暂不提供，不能统计502' &&
+    await detail('recovery-failure') === '质量窗口未达标',
+    'missing host error metrics remain unknown; recovery failure is classified');
   assert((await ui.locator('#runtime-sync-error').innerText()).includes('采集 / 同步错误') &&
     await detail('error') === '管理 API 连接失败或超时：[密钥已隐藏] <em>transport</em>' &&
     await ui.locator('#runtime-detail-error em').count() === 0, 'management diagnostics are plain text, redacted and distinct from model-request errors');
@@ -619,8 +736,8 @@
   assert(detailFilter === '≥40K Token' && await completedWindows.first().locator('.runtime-window-model').count() === 2 &&
     (await completedWindows.first().locator('.runtime-window-model').nth(0).innerText()).includes('gpt-fixture · 流式 · 12 次有效') &&
     (await completedWindows.first().locator('.runtime-window-model').nth(1).innerText()).includes('other-model-fixture · 同步 · 8 次有效') &&
-    (await completedWindows.first().locator('.runtime-window-model').nth(0).innerText()).includes('首字 900 ms（12/12）'),
-    'model usage shows all 20 calls across models and their own TTFT sample counts');
+    (await completedWindows.first().locator('.runtime-window-model').nth(0).innerText()).includes('首字 900 ms（12/12）') &&
+    'window statistics render cumulative and per-request diagnostics');
   const firstWindowLines = await completedWindows.nth(0).locator('.runtime-window-line').allTextContents();
   assert(await completedWindows.count() === 3 &&
     JSON.stringify(await completedWindows.locator('strong').allTextContents()) === JSON.stringify(['窗口 1 · 异常', '窗口 2 · 优秀', '窗口 3 · 未知']) &&
@@ -632,6 +749,12 @@
     firstWindowLines.some((line) => line.includes('采样 20') && line.includes('剔除 5：小请求 4 / 容量未知 1')) &&
     firstWindowLines.some((line) => line.includes('有效 20/20')),
     'detail shows the latest three account windows by end time with separate progress and compact metadata');
+  const firstWindowText = await completedWindows.first().innerText();
+  assert(firstWindowText.includes('Token 830K') &&
+    firstWindowText.includes('平均耗时 1600ms') &&
+    firstWindowText.includes('速度 3.8k tok/s') &&
+    firstWindowText.includes('参考 $0.4200 / 实际 $0.3700'),
+    'completed window renders its own cumulative statistics');
   assert((await completedWindows.nth(2).innerText()).includes('<img src=x onerror=alert(1)> [密钥已隐藏]') &&
     (await completedWindows.nth(2).innerText()).includes('首字 均值未知（4/20）') &&
     await completedWindows.nth(2).locator('img').count() === 0, 'window model labels are safe and unavailable averages retain the actual sample count');
@@ -640,6 +763,10 @@
   assert(await currentWindows.count() === 1 && (await currentWindows.nth(0).innerText()).includes('当前窗口 · 采样中') &&
     (await currentWindows.nth(0).innerText()).includes('有效 6/20') &&
     (await currentWindows.nth(0).innerText()).includes('剔除 3：小请求 2 / 容量未知 1') &&
+    (await currentWindows.nth(0).innerText()).includes('Token 232K') &&
+    (await currentWindows.nth(0).innerText()).includes('平均耗时 1500ms') &&
+    (await currentWindows.nth(0).innerText()).includes('速度 2.0k tok/s') &&
+    (await currentWindows.nth(0).innerText()).includes('参考 $0.0800 / 实际 $0.0600') &&
     (await currentWindows.nth(0).innerText()).includes('gpt-fixture · 流式 · 4 次有效') &&
     (await currentWindows.nth(0).innerText()).includes('other-model-fixture · 同步 · 2 次有效'),
     'current account window totals six requests across model usage details and keeps its own exclusions');
@@ -832,9 +959,30 @@
   await page.setViewportSize({ width: 1180, height: 900 });
   checks.push('compact monitoring lists and host scheduling colors');
   checks.push('unavailable categories and yellow manual group with scheduling state');
+  const eventPageLabel = await ui.locator('#event-page-label').innerText();
+  const eventTotalPages = Number(eventPageLabel.match(/第 1 \/ (\d+) 页/)?.[1]);
+  assert(eventTotalPages > 1 && await ui.locator('#event-pagination').isVisible(), 'total operation pagination shows multiple pages');
   await ui.locator('#event-next').click();
+  await ui.locator('#event-page-label').getByText(`第 2 / ${eventTotalPages} 页`, { exact: true }).waitFor();
   await poll();
-  assert(await ui.locator('#event-page-label').innerText() === '第 2 / 3 页', 'log polling preserves page');
+  assert(await ui.locator('#event-page-label').innerText() === `第 2 / ${eventTotalPages} 页`, 'log polling preserves page');
+  await ui.locator('#event-account-filter').selectOption('2082');
+  assert((await ui.locator('#event-rows').innerText()).includes('备用 API Key') &&
+    !(await ui.locator('#event-rows').innerText()).includes('主力 API Key'),
+    'operation records filter by account');
+  await ui.locator('#event-filter-reset').click();
+  await ui.locator('#event-keyword-filter').fill('其他账号的操作');
+  assert(await ui.locator('#event-rows > tr').count() === 1 &&
+    (await ui.locator('#event-rows').innerText()).includes('其他账号的操作'),
+    'operation records filter by keyword');
+  await ui.locator('#event-filter-reset').click();
+  await monitorButton('2081').click();
+  const independentAccountEvents = ui.locator('#runtime-account-events > li');
+  assert(await ui.locator('#runtime-account-events-page').innerText() === '第 1 / 3 页' &&
+    await independentAccountEvents.nth(1).locator('p').innerText() === '操作 30' &&
+    !(await ui.locator('#runtime-account-events').innerText()).includes('操作 20'),
+    'total operation pagination remains independent from account operation pagination');
+  await ui.locator('[data-close-runtime]').last().click();
   assert(!(await ui.locator('#event-clear').isDisabled()), 'clear records is available when records exist');
   await ui.locator('#event-clear').click();
   await ui.locator('#clear-events-confirm').click();

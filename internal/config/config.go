@@ -304,12 +304,26 @@ func Decode(raw []byte) (Config, error) {
 			if setting.Group == "temporary" {
 				return c, errors.New("临时组账号不能设置托底资格")
 			}
-			if setting.Platform != "" {
-				fallbackByPlatform[setting.Platform]++
-				if fallbackByPlatform[setting.Platform] > 2 {
-					return c, fmt.Errorf("平台 %s 最多设置 2 个托底账号", setting.Platform)
-				}
+			platform := setting.Platform
+			if platform == "unknown" {
+				platform = ""
 			}
+			fallbackByPlatform[platform]++
+			if fallbackByPlatform[platform] > 2 {
+				if platform == "" {
+					platform = "未知"
+				}
+				return c, fmt.Errorf("平台 %s 最多设置 2 个托底账号", platform)
+			}
+		}
+	}
+	unknownFallbacks := fallbackByPlatform[""]
+	for platform, count := range fallbackByPlatform {
+		if platform == "" {
+			continue
+		}
+		if count+unknownFallbacks > 2 {
+			return c, fmt.Errorf("平台 %s 的托底账号与未知平台账号合计不能超过 2 个", platform)
 		}
 	}
 	if c.GroupPriorities == nil {

@@ -177,6 +177,16 @@ func retryPriorQualityHistory(ctx context.Context, api API, row *AccountStatus, 
 // decisions and restoration data.
 func historyKey(id int64) string { return "quality-history." + strconv.FormatInt(id, 10) }
 
+func clearQualityHistory(ctx context.Context, store Store, id int64, c config.Config, session time.Time) error {
+	history := accountQualityHistory{AdminURL: c.AdminURL, Executor: c.ExecutorHostname,
+		SamplingSince: session, Scope: accountQualityScope}
+	raw, err := json.Marshal(history)
+	if err != nil {
+		return err
+	}
+	return store.Set(ctx, historyKey(id), raw)
+}
+
 func readQualityHistory(ctx context.Context, store Store, c config.Config, row *AccountStatus, session time.Time) *accountQualityHistory {
 	raw, err := store.Get(ctx, historyKey(row.ID))
 	var saved accountQualityHistory
@@ -274,6 +284,17 @@ func writeQualityHistory(ctx context.Context, store Store, item *managedAccount,
 	if saved == nil {
 		return
 	}
+	if item.recordResetHistory {
+		saved.History = nil
+		saved.LastSample = ""
+		raw, err := json.Marshal(saved)
+		if err != nil || store.Set(ctx, historyKey(item.row.ID), raw) != nil {
+			item.row.Error = joinError(item.row.Error, "无法清空质量窗口历史")
+		} else {
+			item.recordResetHistory = false
+		}
+		return
+	}
 	// Preserve the older cursor until its missing history is recovered or is
 	// displaced by a complete set of three new windows.
 	if item.priorQualityPending && len(item.priorQualityWindows)+len(item.qualityWindows) < qualityHistoryLimit {
@@ -292,7 +313,11 @@ func writeQualityHistory(ctx context.Context, store Store, item *managedAccount,
 			Requests: window.Requests, MinInputTokens: window.MinInputTokens,
 			ExcludedSmallRequests: window.ExcludedSmallRequests, ExcludedUnknownRequests: window.ExcludedUnknownRequests,
 			CacheRatio: window.CacheRatio, AverageFirstTokenMs: window.AverageFirstTokenMs, FirstTokenSamples: window.FirstTokenSamples,
-			QualityGrade: result, ExcellentRequests: summary.Excellent, GoodRequests: summary.Good, FairRequests: summary.Fair,
+			InputTokens: window.InputTokens, OutputTokens: window.OutputTokens,
+			CacheCreationTokens: window.CacheCreationTokens, CacheReadTokens: window.CacheReadTokens,
+			TotalCost: window.TotalCost, ActualCost: window.ActualCost, DurationMs: window.DurationMs,
+			DurationSamples: window.DurationSamples,
+			QualityGrade:    result, ExcellentRequests: summary.Excellent, GoodRequests: summary.Good, FairRequests: summary.Fair,
 			AbnormalRequests: summary.Abnormal, UnknownRequests: summary.Unknown, QualifiedRequests: summary.Qualified,
 			Models: modelDetails(window.Models), Result: result, Reason: summary.Reason}
 		next.History = append([]QualityWindowHistory{entry}, next.History[:min(qualityHistoryLimit-1, len(next.History))]...)
@@ -341,44 +366,65 @@ func evaluateQuality(r *ActionRecord, item *managedAccount, rule config.Rule, no
 	return false, recovering && r.GoodWindows >= recoveryWindows(rule)
 }
 
-func freshInstantEviction(item *managedAccount, rule config.Rule) (sample, reason string) {
+func freshInstantEviction(item *managedAccount, rule config.Rule) (sample, reason string, snapshots []QualitySampleSnapshot) {
 	r, current := item.record, item.row.quality
 	if !rule.InstantEvictionEnabled || current == nil || !current.WindowKnown ||
 		(r.FailureKind != "" && r.RecoveryStartedAt == nil) {
-		return "", ""
+		return "", "", nil
 	}
 	after := latestSample(r.LastQualityWindow, r.LastBadSample)
 	for _, window := range item.qualityWindows {
 		if freshQualityWindow(window, r.LastQualityWindow) && (after == "" || sampleAfter(window.LastSample, after)) {
-			if failed, reason := instantEviction(&window, rule); failed {
-				return window.LastSample, reason
+			if failed, reason, samples := instantEvictionWithSamples(&window, rule); failed {
+				return window.LastSample, reason, qualitySampleSnapshots(samples)
 			}
 		}
 	}
 	if current.LastSample != "" && (after == "" || sampleAfter(current.LastSample, after)) {
-		if failed, reason := instantEviction(current, rule); failed {
-			return current.LastSample, reason
+		if failed, reason, samples := instantEvictionWithSamples(current, rule); failed {
+			return current.LastSample, reason, qualitySampleSnapshots(samples)
 		}
 	}
-	return "", ""
+	return "", "", nil
 }
 
 func instantEviction(window *adminapi.QualityWindow, rule config.Rule) (bool, string) {
+	failed, message, _ := instantEvictionWithSamples(window, rule)
+	return failed, message
+}
+
+func instantEvictionWithSamples(window *adminapi.QualityWindow, rule config.Rule) (bool, string, []adminapi.QualitySample) {
 	if !rule.InstantEvictionEnabled || window == nil {
-		return false, ""
+		return false, "", nil
 	}
-	failed, reason := window.RecentQualityEviction(rule.InstantEvictionSamples, rule.InstantEvictionHits,
+	failed, matchReason, samples := window.RecentQualityEvictionWithSamples(rule.InstantEvictionSamples, rule.InstantEvictionHits,
 		rule.InstantEvictionCacheRatio, int64(rule.InstantEvictionTTFTMs))
 	if !failed {
-		return false, ""
+		return false, "", nil
 	}
 	message := fmt.Sprintf("实时切除：%d 次滚动窗口内命中 %d 次", rule.InstantEvictionSamples, rule.InstantEvictionHits)
-	if strings.Contains(reason, "cache") {
+	if strings.Contains(matchReason, "cache") {
 		message += fmt.Sprintf("（单次缓存 < %.1f%%）", rule.InstantEvictionCacheRatio*100)
 	} else {
 		message += fmt.Sprintf("（单次首字 > %d ms）", rule.InstantEvictionTTFTMs)
 	}
-	return true, message
+	return true, message, samples
+}
+
+func qualitySampleSnapshots(samples []adminapi.QualitySample) []QualitySampleSnapshot {
+	if len(samples) == 0 {
+		return nil
+	}
+	snapshots := make([]QualitySampleSnapshot, 0, len(samples))
+	for _, sample := range samples {
+		item := QualitySampleSnapshot{CacheRatio: sample.CacheRatio}
+		if sample.FirstTokenMs != nil {
+			value := *sample.FirstTokenMs
+			item.FirstTokenMs = &value
+		}
+		snapshots = append(snapshots, item)
+	}
+	return snapshots
 }
 
 func modelDetails(models []adminapi.QualityModelUsage) []adminapi.QualityModelUsage {
@@ -394,7 +440,8 @@ func fillQualityStatus(row *AccountStatus, r *ActionRecord, saved *accountQualit
 	}
 	status := &QualityStatus{MinInputTokens: row.MinInputTokens,
 		History: []QualityWindowHistory{}, Models: []adminapi.QualityModelUsage{},
-		Reason: "未到达已知窗口边界，当前窗口不可确认"}
+		InstantSamples: row.InstantEvictionSamples,
+		Reason:         "未到达已知窗口边界，当前窗口不可确认"}
 	if saved != nil && len(saved.History) != 0 {
 		status.History = saved.History
 	}
@@ -403,6 +450,10 @@ func fillQualityStatus(row *AccountStatus, r *ActionRecord, saved *accountQualit
 			w.Requests, w.FirstTokenSamples, w.CacheRatio, w.AverageFirstTokenMs
 		status.MinInputTokens, status.ExcludedSmallRequests, status.ExcludedUnknownRequests =
 			w.MinInputTokens, w.ExcludedSmallRequests, w.ExcludedUnknownRequests
+		status.InputTokens, status.OutputTokens = w.InputTokens, w.OutputTokens
+		status.CacheCreationTokens, status.CacheReadTokens = w.CacheCreationTokens, w.CacheReadTokens
+		status.TotalCost, status.ActualCost = w.TotalCost, w.ActualCost
+		status.DurationMs, status.DurationSamples = w.DurationMs, w.DurationSamples
 		status.WindowKnown, status.Models = w.WindowKnown, modelDetails(w.Models)
 		summary := qualityGrade(rule.QualityGrades, *w)
 		status.QualityGrade, status.ExcellentRequests, status.GoodRequests, status.FairRequests = summary.Key, summary.Excellent, summary.Good, summary.Fair

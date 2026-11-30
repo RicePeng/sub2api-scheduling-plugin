@@ -58,6 +58,10 @@
   let manualRequestBusy = false;
   let countdownTimer = null;
   let detailAccountId = null;
+  let monitoringMetrics = null;
+  let monitoringTimeline = [];
+  let configAudit = [];
+  let eventFilters = { account: '', category: '', keyword: '' };
   let configLoaded = false;
   let runtimeReady = false;
   let busy = false;
@@ -74,6 +78,9 @@
   const expandedMonitorAccounts = new Set();
   let eventPage = 1;
   const eventPageSize = 10;
+  let accountEventPage = 1;
+  const accountEventPageSize = 10;
+  const accountEventLimit = 30;
   const pending = new Map();
   const secrets = new Set();
   const token = new URLSearchParams(window.location.hash.slice(1)).get('bridge_token') || '';
@@ -799,9 +806,10 @@
     const previous = $('event-prev');
     const next = $('event-next');
     if (!body || !empty || !pagination || !pageLabel || !previous || !next) return;
-    const totalPages = Math.max(1, Math.ceil(eventLog.length / eventPageSize));
+    const filtered = filteredEvents();
+    const totalPages = Math.max(1, Math.ceil(filtered.length / eventPageSize));
     eventPage = Math.min(Math.max(1, eventPage), totalPages);
-    const pageItems = eventLog.slice((eventPage - 1) * eventPageSize, eventPage * eventPageSize).map((event) => {
+    const pageItems = filtered.slice((eventPage - 1) * eventPageSize, eventPage * eventPageSize).map((event) => {
       const accountID = Number(event.account_id);
       const accountName = typeof event.account_name === 'string' && event.account_name.trim()
         ? event.account_name.trim() : accounts.find((item) => Number(item.id) === accountID)?.name || '账号';
@@ -828,10 +836,27 @@
       renderedEventRows = pageItems;
     }
     empty.hidden = pageItems.length > 0;
-    pagination.hidden = eventLog.length === 0;
+    if (!pageItems.length && eventLog.length) {
+      empty.querySelector('strong').textContent = '没有匹配的记录';
+      empty.querySelector('span').textContent = '调整账号、类型或关键词筛选后重试。';
+    } else {
+      empty.querySelector('strong').textContent = '暂无操作记录';
+      empty.querySelector('span').textContent = '启用自动管理或检测到人工变更后，记录会显示在这里。';
+    }
+    pagination.hidden = filtered.length === 0;
     pageLabel.textContent = `第 ${eventPage} / ${totalPages} 页`;
     previous.disabled = eventPage <= 1;
     next.disabled = eventPage >= totalPages;
+  }
+
+  function filteredEvents() {
+    const keyword = eventFilters.keyword.trim().toLowerCase();
+    return eventLog.filter((event) => {
+      if (eventFilters.account && String(event.account_id) !== eventFilters.account) return false;
+      if (eventFilters.category && (event.category || 'state') !== eventFilters.category) return false;
+      if (!keyword) return true;
+      return `${event.action || ''} ${event.message || ''}`.toLowerCase().includes(keyword);
+    });
   }
 
   function renderEvents(events) {
@@ -839,8 +864,25 @@
     const visible = incoming.filter((event) => !hiddenEventKeys.has(eventKey(event))).reverse();
     const changed = !sameData(eventLog, visible);
     if (changed) eventLog = visible;
+    renderEventAccountFilter();
     renderEventPage();
     return changed;
+  }
+
+  function renderEventAccountFilter() {
+    const select = $('event-account-filter');
+    if (!select) return;
+    const selected = eventFilters.account;
+    const ids = [...new Set(eventLog.map((event) => Number(event.account_id)).filter((id) => id > 0))]
+      .sort((a, b) => a - b);
+    const options = [new Option('全部账号', '')];
+    for (const id of ids) {
+      const account = accounts.find((item) => Number(item.id) === id);
+      options.push(new Option(`${account?.name || '账号'} · ID ${id}`, String(id)));
+    }
+    select.replaceChildren(...options);
+    select.value = options.some((option) => option.value === selected) ? selected : '';
+    eventFilters.account = select.value;
   }
 
   function eventKey(event) {
@@ -848,8 +890,11 @@
   }
 
   function renderAccountEvents(account) {
-    const events = eventLog.filter((event) => String(event.account_id) === account.id).slice(0, 5);
-    $('runtime-account-events').replaceChildren(...events.map((event) => {
+    const events = eventLog.filter((event) => String(event.account_id) === account.id).slice(0, accountEventLimit);
+    const totalPages = Math.max(1, Math.ceil(events.length / accountEventPageSize));
+    accountEventPage = Math.min(Math.max(1, accountEventPage), totalPages);
+    const pageEvents = events.slice((accountEventPage - 1) * accountEventPageSize, accountEventPage * accountEventPageSize);
+    $('runtime-account-events').replaceChildren(...pageEvents.map((event) => {
       const item = document.createElement('li');
       const heading = document.createElement('div');
       const time = document.createElement('time');
@@ -861,6 +906,11 @@
       return item;
     }));
     $('runtime-account-events-empty').hidden = events.length > 0;
+    $('runtime-account-events-pagination').hidden = events.length <= accountEventPageSize;
+    setText('runtime-account-events-page-label', events.length ? `共 ${events.length} 条` : '');
+    setText('runtime-account-events-page', `第 ${accountEventPage} / ${totalPages} 页`);
+    $('runtime-account-events-prev').disabled = accountEventPage <= 1;
+    $('runtime-account-events-next').disabled = accountEventPage >= totalPages;
   }
 
   function editButton(account) {
@@ -868,7 +918,7 @@
     button.className = 'row-edit';
     button.type = 'button';
     button.textContent = '信息修改';
-    button.disabled = !configLoaded || busy || !runtimeReady || automationEnabled;
+    button.disabled = !configLoaded || busy || !runtimeReady;
     button.addEventListener('click', () => openAccountDialog(account));
     return button;
   }
@@ -927,8 +977,15 @@
     return row;
   }
 
+  function resetAccountQualityAfterPlacementChange(account) {
+    if (!automationEnabled || !account) return;
+    const cleared = clearAccountSession(account);
+    Object.assign(account, cleared);
+  }
+
   function showRuntimeDetails(account) {
     detailAccountId = account.id;
+    accountEventPage = 1;
     renderRuntimeDetails(account);
     $('runtime-detail-dialog').showModal();
   }
@@ -1002,7 +1059,10 @@
     const runtime = collecting ? account.diagnostics : null;
     const checkQuality = !group.alwaysOn && group.callable !== false;
     $('runtime-diagnostics').hidden = !runtime;
-    setText('runtime-detail-error-requests', runtime?.errorRequests !== null && runtime?.errorRequests !== undefined ? `${runtime.errorRequests} 次` : unknownErrorCount);
+    const errorMetricsText = runtime?.errorRequests !== null && runtime?.errorRequests !== undefined
+      ? `${runtime.errorRequests} 次${runtime.errorMetricsSource ? ` · ${runtime.errorMetricsSource}` : ''}` : unknownErrorCount;
+    setText('runtime-detail-error-requests', errorMetricsText);
+    setText('runtime-detail-recovery-failure', runtime ? recoveryFailureLabel(runtime.recoveryFailureKind) : '—');
     setText('runtime-detail-status-since', runtimeTime(runtime?.statusSince));
     setText('runtime-detail-failure-kind', runtime ? ({ temporary: '宿主临时异常', quality: '质量异常', account: '账号异常', policy: '策略限制' })[runtime.failureKind] || '无' : '—');
     setText('runtime-detail-failure-counts', `${count(runtime?.failureCount)} / ${count(runtime?.temporaryFailures)}`);
@@ -1020,7 +1080,28 @@
       ? `异常 ${count(runtime.badWindows)} / ${confirmWindows(rule.trigger_samples)} · 恢复需 1 个完整非异常窗口 · ${instant}`
       : group.alwaysOn ? '常用组不执行质量规则' : '临时组不参与调用');
     renderQualityWindows(account, collecting && group.callable !== false, rule, checkQuality);
+    renderInstantEviction(runtime?.sampling, runtime?.instantTrigger);
+    $('runtime-detail-error-requests').title = runtime?.errorMetricsSource || '';
     updateDetailRetry(account);
+  }
+
+  function recoveryFailureLabel(kind) {
+    return ({ quality_window: '质量窗口未达标', host: '宿主状态未恢复', permission: '权限不足',
+      manual: '人工中止', unknown: '其他原因' })[kind] || '无';
+  }
+
+  function renderInstantEviction(sampling, trigger) {
+    const section = $('runtime-instant-eviction');
+    const samples = Array.isArray(sampling?.instant_samples) ? sampling.instant_samples : [];
+    section.hidden = samples.length === 0 && !trigger;
+    setText('runtime-instant-reason', trigger ? safeText(trigger) : '最近滚动窗口样本');
+    $('runtime-instant-samples').replaceChildren(...samples.map((sample) => {
+      const item = document.createElement('li');
+      const cache = Number.isFinite(sample.cache_ratio) ? `${(sample.cache_ratio * 100).toFixed(1)}%` : '未知';
+      const ttft = Number.isInteger(sample.first_token_ms) ? `${sample.first_token_ms} ms` : '首字缺失';
+      item.textContent = `缓存 ${cache} · 首字 ${ttft}`;
+      return item;
+    }));
   }
 
   function renderQualityWindows(account, collecting, rule, checkQuality) {
@@ -1100,6 +1181,10 @@
         ? `${Math.round(window.average_first_token_ms)} ms` : `样本不足 ${count(window.first_token_samples)}/${required}`;
       metrics.textContent = `缓存 ${ratio} · 首字 ${ttft}`;
       entry.append(metrics);
+      const statistics = document.createElement('p');
+      statistics.className = 'runtime-window-line runtime-window-statistics';
+      statistics.textContent = windowStatisticsText(window);
+      entry.append(statistics, makeWindowTokenBreakdown(window));
       const models = makeWindowModels(window);
       if (models) entry.append(models);
     }
@@ -1110,6 +1195,46 @@
       entry.append(reason);
     }
     return entry;
+  }
+
+  function compactNumber(value) {
+    if (!Number.isFinite(value) || value < 0) return '—';
+    if (value >= 1e6) return `${(value / 1e6).toFixed(value >= 1e7 ? 0 : 1)}M`;
+    if (value >= 1e3) return `${(value / 1e3).toFixed(value >= 1e4 ? 0 : 1)}K`;
+    return String(Math.round(value));
+  }
+
+  function windowTokens(window) {
+    const input = Number(window.input_tokens);
+    const output = Number(window.output_tokens);
+    const creation = Number(window.cache_creation_tokens);
+    const read = Number(window.cache_read_tokens);
+    if (![input, output, creation, read].every((value) => Number.isFinite(value) && value >= 0)) {
+      return { input: null, output: null, creation: null, read: null, total: null };
+    }
+    return { input, output, creation, read, total: input + output + creation + read };
+  }
+
+  function windowStatisticsText(window) {
+    const tokens = windowTokens(window);
+    const actual = Number.isFinite(window.actual_cost) ? `$${window.actual_cost.toFixed(4)}` : '—';
+    const reference = Number.isFinite(window.total_cost) ? `$${window.total_cost.toFixed(4)}` : '—';
+    const averageDuration = window.duration_samples > 0 ? window.duration_ms / window.duration_samples : null;
+    const speed = window.duration_samples > 0 && window.duration_ms > 0 && Number.isFinite(tokens.output)
+      ? tokens.output / (window.duration_ms / 1000) : null;
+    const average = averageDuration === null ? '—' : `${Math.round(averageDuration)}ms`;
+    const speedText = speed === null ? '样本不足' : speed >= 1000 ? `${(speed / 1000).toFixed(1)}k tok/s` : `${speed.toFixed(1)} tok/s`;
+    const speedLabel = window.duration_samples > 0 && window.duration_samples < window.requests ? '（部分耗时样本）' : '';
+    return `Token ${compactNumber(tokens.total)} · 平均耗时 ${average} · 速度 ${speedText}${speedLabel} · 参考 ${reference} / 实际 ${actual}`;
+  }
+
+  function makeWindowTokenBreakdown(window) {
+    const tokens = windowTokens(window);
+    const detail = document.createElement('p');
+    detail.className = 'runtime-window-line runtime-window-token-detail';
+    detail.textContent = `输入 ${compactNumber(tokens.input)} · 输出 ${compactNumber(tokens.output)} · 缓存写入 ${compactNumber(tokens.creation)} · 缓存读取 ${compactNumber(tokens.read)}`;
+    detail.title = 'Token 为本质量窗口内全部有效请求的累计值；速度按输出 Token / 平均请求耗时计算。';
+    return detail;
   }
 
   function makeWindowModels(window) {
@@ -1131,7 +1256,13 @@
         ? `${Math.round(model.average_first_token_ms)} ms（${count(model.first_token_samples)}/${count(model.requests)}）`
         : `均值未知（${count(model.first_token_samples)}/${count(model.requests)}）`;
       metrics.textContent = `缓存 ${ratio} · 首字 ${ttft}`;
-      row.append(label, metrics);
+      const tokens = windowTokens(model);
+      const speed = model.duration_samples > 0 && model.duration_ms > 0 && Number.isFinite(Number(model.output_tokens))
+        ? Number(model.output_tokens) / (model.duration_ms / 1000) : null;
+      const stats = document.createElement('p');
+      const speedText = speed === null ? '样本不足' : speed >= 1000 ? `${(speed / 1000).toFixed(1)}k tok/s` : `${speed.toFixed(1)} tok/s`;
+      stats.textContent = `Token ${compactNumber(tokens.total)} · 平均 ${model.duration_samples > 0 ? `${Math.round(model.duration_ms / model.duration_samples)}ms` : '—'} · 速度 ${speedText}`;
+      row.append(label, metrics, stats);
       usage.append(row);
     }
     return usage;
@@ -1177,9 +1308,24 @@
 
   function renderExceptionArea(exceptions, collecting) {
     const details = document.createElement('section');
-    details.className = 'exception-area';
+    details.className = exceptions.length ? 'exception-area has-exceptions' : 'exception-area';
     const summary = document.createElement('h4');
-    summary.innerHTML = `不可调用区 <span class="exception-count">${exceptions.length}</span>`;
+    const icon = document.createElement('span');
+    icon.className = 'exception-alert-icon';
+    icon.textContent = '!';
+    icon.setAttribute('aria-hidden', 'true');
+    const heading = document.createElement('span');
+    heading.className = 'exception-heading';
+    const title = document.createElement('strong');
+    title.textContent = '不可调用区';
+    const note = document.createElement('small');
+    note.textContent = exceptions.length ? `${exceptions.length} 个账号需要关注` : '当前没有需要关注的账号';
+    heading.append(title, note);
+    const count = document.createElement('span');
+    count.className = 'exception-count';
+    count.textContent = String(exceptions.length);
+    summary.append(icon, heading, count);
+    summary.setAttribute('aria-label', `不可调用区，${exceptions.length} 个账号`);
     details.append(summary);
     if (!exceptions.length) {
       const empty = document.createElement('p');
@@ -1280,10 +1426,15 @@
       event.preventDefault();
       section.classList.remove('drag-over');
       const account = accounts.find((item) => item.id === draggedAccountId);
-      if (account && !busy && configLoaded && !automationEnabled && account.group !== group.id) {
+      if (account && !busy && configLoaded && runtimeReady && account.group !== group.id) {
         const oldGroup = account.group;
         account.group = group.id;
-        if (!await saveConfig(false)) account.group = oldGroup;
+        if (!await saveConfig(false)) {
+          account.group = oldGroup;
+        } else if (account) {
+          const saved = accounts.find((item) => item.id === account.id);
+          if (saved) resetAccountQualityAfterPlacementChange(saved);
+        }
         renderGroups();
       }
     });
@@ -1291,7 +1442,7 @@
   }
 
   function enableAccountDrag(row, account) {
-    row.draggable = configLoaded && !busy && !automationEnabled;
+    row.draggable = configLoaded && !busy && runtimeReady;
     row.dataset.accountId = account.id;
     row.addEventListener('dragstart', (event) => {
       draggedAccountId = account.id;
@@ -1360,13 +1511,131 @@
     $('overview-callable').textContent = String(callable);
     $('overview-exception').textContent = String(exceptions);
     $('overview-needs-rate').textContent = String(needsRate);
-    const labels = { stable: '稳定', frequent_switch: '频繁切换', anomaly_detected: '检测到异常', unavailable: '无可调用账号', idle: '未启动', standby: '待机', error: '运行异常', unknown: '待确认' };
+    const labels = { stable: '稳定', watch: '关注', degrading: '退化', frequent_switch: '频繁切换',
+      anomaly_detected: '检测到异常', unavailable: '无可调用账号', idle: '未启动', standby: '待机',
+      error: '运行异常', unknown: '待确认' };
     const overall = $('overview-state');
     if (overall) {
       overall.textContent = labels[overallMonitoring.state] || '待确认';
       overall.title = overallMonitoring.reason || '';
     }
     setText('overview-reason', overallMonitoring.reason || '');
+    const metrics = monitoringMetrics || {};
+    setText('overview-switches', count(metrics.switch_count ?? 0));
+    $('overview-switches').title = `最近 ${count(metrics.window_minutes)} 分钟确认的主调度切换次数`;
+    setText('overview-recovery-failures', count(metrics.recovery_failures ?? 0));
+    setText('overview-temporary-failures', count(metrics.temporary_failures ?? 0));
+    setText('overview-fallback-count', count(metrics.fallback_count ?? 0));
+    setText('overview-abnormal-ratio', Number.isFinite(metrics.abnormal_ratio) ? `${(metrics.abnormal_ratio * 100).toFixed(0)}%` : '—');
+    if (Number.isFinite(metrics.trend) === false && metrics.trend) {
+      overall.textContent = labels[metrics.trend] || labels[overallMonitoring.state] || '待确认';
+      overall.title = overallMonitoring.reason || '';
+    }
+    renderMonitoringTrend(metrics.history);
+  }
+
+  function renderMonitoringTrend(history) {
+    const points = Array.isArray(history) ? history : [];
+    $('monitoring-trend-empty').hidden = points.length > 0;
+    if (!points.length) {
+      $('monitoring-trend-list').replaceChildren();
+      return;
+    }
+    const latest = points[points.length - 1];
+    const charts = [
+      { icon: '↻', label: '窗口切换', value: latest.switch_count ?? 0, detail: '本周期确认的主调度切换', key: 'switch_count', colour: 'var(--blue)' },
+      { icon: '!', label: '恢复失败', value: latest.recovery_failures ?? 0, detail: '账号恢复尝试失败累计', key: 'recovery_failures', colour: 'var(--danger)' },
+      { icon: '⚠', label: '异常账号', value: latest.abnormal_accounts ?? 0, detail: `${latest.callable_accounts ?? 0} 个账号当前可调用`, key: 'abnormal_accounts', colour: 'var(--gold)' },
+      { icon: '●', label: '可调用', value: latest.callable_accounts ?? 0, detail: `${latest.abnormal_accounts ?? 0} 个账号异常`, key: 'callable_accounts', colour: 'var(--green)' },
+    ];
+    $('monitoring-trend-list').replaceChildren(...charts.map((chart) => {
+      const item = document.createElement('li');
+      const icon = document.createElement('span');
+      icon.className = 'monitoring-trend-icon';
+      icon.textContent = chart.icon;
+      icon.style.color = chart.colour;
+      const label = document.createElement('strong');
+      label.textContent = chart.label;
+      const value = document.createElement('span');
+      value.className = 'monitoring-trend-value';
+      value.textContent = String(chart.value);
+      const detail = document.createElement('span');
+      detail.className = 'monitoring-trend-detail';
+      detail.textContent = chart.detail;
+      detail.title = runtimeTime(Date.parse(latest.time));
+      item.append(icon, label, value, detail, makeTrendChart(points, chart.key, chart.colour));
+      return item;
+    }));
+  }
+
+  function makeTrendChart(points, key, colour) {
+    const width = 220, height = 42, padding = 3;
+    const values = points.slice(-30).map((point) => Number(point[key]) || 0);
+    if (!values.length) return document.createElement('span');
+    const max = Math.max(1, ...values);
+    const x = (index) => values.length === 1 ? width / 2 : padding + index * (width - padding * 2) / (values.length - 1);
+    const y = (value) => height - padding - value / max * (height - padding * 2);
+    const line = values.map((value, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)} ${y(value).toFixed(1)}`).join(' ');
+    const area = `${line} L${x(values.length - 1).toFixed(1)} ${height - padding} L${x(0).toFixed(1)} ${height - padding} Z`;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'monitoring-trend-chart');
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', `${key} 最近 ${values.length} 个周期趋势`);
+    svg.style.color = colour;
+    const baseline = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    baseline.setAttribute('class', 'trend-baseline');
+    baseline.setAttribute('d', `M${padding} ${height - padding}H${width - padding}`);
+    const areaPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    areaPath.setAttribute('class', 'trend-area');
+    areaPath.setAttribute('d', area);
+    areaPath.style.fill = colour;
+    const linePath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    linePath.setAttribute('d', line);
+    linePath.style.stroke = colour;
+    svg.append(baseline, areaPath, linePath);
+    return svg;
+  }
+
+  function renderTimeline(timeline) {
+    monitoringTimeline = Array.isArray(timeline) ? timeline : [];
+    $('monitoring-timeline-count').textContent = `${monitoringTimeline.length} 条`;
+    $('monitoring-timeline-empty').hidden = monitoringTimeline.length > 0;
+    $('monitoring-timeline-list').replaceChildren(...monitoringTimeline.map((item) => {
+      const entry = document.createElement('li');
+      const heading = document.createElement('strong');
+      heading.textContent = `${item.previous_name || `账号 ${item.previous_account_id || '—'}`} → ${item.selected_name || `账号 ${item.selected_account_id}`}`;
+      const detail = document.createElement('p');
+      const duration = Number.isInteger(item.duration_ms) && item.duration_ms >= 0 ? `${item.duration_ms} ms` : '耗时未知';
+      detail.textContent = `${runtimeTime(Date.parse(item.time))} · ${platformNames[item.platform] || item.platform || '平台'} · ${duration} · ${safeText(item.reason, '')}`;
+      entry.append(heading, detail);
+      return entry;
+    }));
+  }
+
+  function renderConfigAudit(entries) {
+    configAudit = Array.isArray(entries) ? entries : [];
+    $('audit-empty').hidden = configAudit.length > 0;
+    $('audit-list').replaceChildren(...configAudit.map((entry) => {
+      const section = document.createElement('article');
+      section.className = 'audit-entry';
+      const heading = document.createElement('strong');
+      heading.textContent = `${runtimeTime(Date.parse(entry.time))} · ${entry.executor || '执行节点'}`;
+      const list = document.createElement('ul');
+      for (const change of Array.isArray(entry.changes) ? entry.changes : []) {
+        const item = document.createElement('li');
+        const scope = document.createElement('strong');
+        scope.textContent = `${change.scope} / ${change.field}`;
+        const before = document.createElement('code');
+        before.textContent = change.before;
+        const after = document.createElement('code');
+        after.textContent = change.after;
+        item.append(scope, '：', before, ' → ', after);
+        list.append(item);
+      }
+      section.append(heading, list);
+      return section;
+    }));
   }
 
   function renderRouteOrder(monitoredGroups) {
@@ -1397,17 +1666,20 @@
     const missing = accounts.filter((account) => account.group !== 'temporary' && effectiveRate(account) === null).length;
     const managementDisabled = !configLoaded || busy || !runtimeReady;
     const settingsDisabled = managementDisabled || automationEnabled;
+    const accountConfigDisabled = managementDisabled;
     const button = $('automation-toggle');
     button.disabled = managementDisabled || (!automationEnabled && (accounts.length === 0 || missing > 0));
     button.textContent = automationEnabled ? '停止监控' : '启动监控';
     button.classList.toggle('is-on', automationEnabled);
     button.classList.toggle('is-off', !automationEnabled);
-    button.title = automationEnabled ? '自动管理启用时参数锁定；关闭并等待恢复后再修改' : missing ? `还有 ${missing} 个非临时组账号需要有效倍率` : accounts.length ? '启用自动管理并同步组优先级' : '先添加监控账号';
+    button.title = automationEnabled ? '账号分组与倍率可调整；监控规则和调度开关仍锁定' : missing ? `还有 ${missing} 个非临时组账号需要有效倍率` : accounts.length ? '启用自动管理并同步组优先级' : '先添加监控账号';
     $('automation-status').textContent = automationEnabled ? '自动管理已启用' : missing ? `${missing} 个账号待设置倍率` : '自动管理未启用';
     $('runtime-automation-state').textContent = automationEnabled ? '已启用' : '未启用';
-    $('new-account-id').disabled = settingsDisabled;
-    $('add-account-button').disabled = settingsDisabled;
-    for (const control of document.querySelectorAll('#view-rules input, #save-rules, #reset-rules, #sort-direction, #edit-group, input[name="rate_mode"], #edit-fixed-rate, #edit-save-button, #delete-account-confirm, .row-edit, .row-remove')) control.disabled = settingsDisabled;
+    $('new-account-id').disabled = accountConfigDisabled;
+    $('add-account-button').disabled = accountConfigDisabled;
+    for (const control of document.querySelectorAll('#view-rules input, #save-rules, #reset-rules, #sort-direction, #delete-account-confirm')) control.disabled = settingsDisabled;
+    for (const control of document.querySelectorAll('#edit-group, input[name="rate_mode"], #edit-fixed-rate, #edit-save-button, .row-edit')) control.disabled = accountConfigDisabled;
+    for (const control of document.querySelectorAll('.row-remove')) control.disabled = settingsDisabled;
     for (const control of document.querySelectorAll('#view-connection input, #save-config, #test-connection')) control.disabled = settingsDisabled;
     for (const control of document.querySelectorAll('.row-schedule')) control.disabled = managementDisabled || automationEnabled || control.dataset.resolved !== 'true';
     updateRuleInputs();
@@ -1415,7 +1687,7 @@
   }
 
   function openAccountDialog(account) {
-    if (automationEnabled) return;
+    if (!configLoaded || busy || (automationEnabled && !runtimeReady)) return;
     editingAccount = account;
     $('dialog-title').textContent = `编辑账号 ${account.id}`;
     $('dialog-name').textContent = account.name;
@@ -1439,7 +1711,8 @@
   }
 
   function addAccount(id) {
-    if (automationEnabled) return '请先关闭自动管理并等待恢复后再添加账号。';
+    if (!configLoaded || busy) return '正在加载或保存配置，请稍后添加账号。';
+    if (automationEnabled && !savedConfig?.admin_url) return '启用监控后，请先配置并保存管理连接再添加账号。';
     if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return '账号 ID 需为有效正整数。';
     if (accounts.some((account) => account.id === id)) return `账号 ${id} 已在监控列表中。`;
     accounts.push({ id, name: `监控账号 ${id}`, platform: 'unknown', group: 'temporary', fallback: false, status: 'ready', fixedRate: 1, accountRate: null, upstreamRate: null, cache: null, calls: 0, letter: id.slice(-2), rateMode: 'upstream', desiredSchedulable: null, resolved: false });
@@ -1561,6 +1834,7 @@
     setQualityGradeFields(savedQualityGrades());
     renderQualityGradeLegend();
     if (config.admin_api_key) secrets.add(config.admin_api_key);
+    renderEventAccountFilter();
     setField('admin-url', config.admin_url);
     setField('admin-api-key', config.admin_api_key);
     setField('account-ids', config.account_ids.join(', '));
@@ -1706,12 +1980,19 @@
       firstTokenLimitReached: samplingActive && raw.first_token_limit_reached === true,
       state, schedulable: raw.schedulable, priority: Number.isFinite(raw.priority) ? raw.priority : null,
       syncError: automationEnabled && !resetSessionPending && (samplingActive || raw.state === 'unknown' && raw.read_ok === false) ? safeText(raw.error, '') : '',
-      diagnostics: samplingActive ? normalizeDiagnostics(raw) : null };
+      diagnostics: samplingActive ? normalizeDiagnostics(raw, true) : null };
   }
-  function normalizeDiagnostics(raw) {
+  function normalizeDiagnostics(raw, active) {
+    const sampling = raw.quality_sampling && typeof raw.quality_sampling === 'object' && !Array.isArray(raw.quality_sampling)
+      ? { ...raw.quality_sampling } : null;
+    if (sampling && active) {
+      const samples = Array.isArray(raw.instant_eviction_samples) ? raw.instant_eviction_samples
+        : Array.isArray(sampling.instant_samples) ? sampling.instant_samples : [];
+      sampling.instant_samples = samples;
+    }
     return {
       statusSince: Date.parse(raw.status_since), badWindows: raw.quality_bad_windows, goodWindows: raw.quality_good_windows,
-      sampling: raw.quality_sampling && typeof raw.quality_sampling === 'object' && !Array.isArray(raw.quality_sampling) ? raw.quality_sampling : null,
+      sampling,
       instantTrigger: raw.instant_eviction_trigger || '',
       scanLimitReached: raw.quality_scan_limit_reached === true,
       failureKind: raw.failure_kind, failureCount: raw.failure_count, temporaryFailures: raw.temporary_failures,
@@ -1720,6 +2001,8 @@
       nextRetryAt: Date.parse(raw.next_retry_at), tier: raw.degradation_level, trial: raw.recovery_trial === true,
       recoveryStartedAt: Date.parse(raw.recovery_started_at),
       errorRequests: raw.error_metrics_available === true && Number.isInteger(raw.error_requests) && raw.error_requests >= 0 ? raw.error_requests : null,
+      errorMetricsSource: active ? raw.error_metrics_source || '' : '',
+      recoveryFailureKind: active ? raw.recovery_failure_kind || '' : '',
     };
   }
   function renderStatus(result) {
@@ -1765,6 +2048,9 @@
     setText('runtime-automation-state', automationEnabled ? '已启用' : '未启用');
     if (snapshot.error) showMessage(safeText(snapshot.error), 'error');
     const eventsChanged = renderEvents(snapshot.events);
+    monitoringMetrics = snapshot.metrics && typeof snapshot.metrics === 'object' ? snapshot.metrics : null;
+    renderTimeline(snapshot.switch_timeline);
+    renderConfigAudit(snapshot.config_audit);
     if (accountsChanged || sessionChanged || wasResetPending !== resetSessionPending || wasSampling !== samplingActive) {
       const oldPlatform = activePlatform;
       renderGroups();
@@ -1836,6 +2122,10 @@
     if (!configLoaded || busy || disposed) return;
     for (const event of eventLog) hiddenEventKeys.add(eventKey(event));
     eventLog = [];
+    eventFilters = { account: '', category: '', keyword: '' };
+    setField('event-account-filter', '');
+    setField('event-category-filter', '');
+    setField('event-keyword-filter', '');
     eventPage = 1;
     renderEventPage();
     if ($('runtime-detail-dialog').open) renderAccountEvents({ id: detailAccountId });
@@ -1896,7 +2186,7 @@
   }));
   async function saveAccountEdits(event) {
     event.preventDefault();
-    if (!editingAccount || busy || !configLoaded || automationEnabled) return;
+    if (!editingAccount || busy || !configLoaded || !runtimeReady) return;
     const mode = document.querySelector('input[name="rate_mode"]:checked').value;
     const rawRate = $('edit-fixed-rate').value.trim();
     const fixedRate = Number(rawRate);
@@ -1919,10 +2209,15 @@
       return;
     }
     if (fallback) {
-      const platform = account.platform || 'unknown';
-      const count = accounts.filter((item) => item.id !== id && item.fallback && (item.platform || 'unknown') === platform).length;
-      if (count >= 2) {
-        $('edit-rate-error').textContent = '每个平台最多设置 2 个托底账号。';
+      const selected = accounts.filter((item) => item.id !== id && item.fallback);
+      selected.push({ platform: account.platform || 'unknown' });
+      const unknown = selected.filter((item) => !item.platform || item.platform === 'unknown').length;
+      const counts = new Map();
+      selected.forEach((item) => {
+        if (item.platform && item.platform !== 'unknown') counts.set(item.platform, (counts.get(item.platform) || 0) + 1);
+      });
+      if (unknown > 2 || [...counts.values()].some((count) => count + unknown > 2)) {
+        $('edit-rate-error').textContent = '未知平台账号也会占用名额；每个平台最多设置 2 个托底账号。';
         $('edit-rate-error').hidden = false;
         return;
       }
@@ -1939,6 +2234,10 @@
     if (mode === 'fixed') account.fixedRate = fixedRate;
     $('edit-rate-error').hidden = true;
     if (await saveConfig(false)) {
+      if (nextGroup !== previous.group) {
+        const saved = accounts.find((item) => item.id === id);
+        if (saved) resetAccountQualityAfterPlacementChange(saved);
+      }
       $('account-dialog').close();
       editingAccount = null;
     } else {
@@ -2009,12 +2308,44 @@
     $('save-message').textContent = `${platformNames[activePlatform] || activePlatform} 的分组规则与共享质量等级阈值已恢复默认，保存后生效。`;
   });
   $('save-rules').addEventListener('click', async () => {
-    if (automationEnabled) return;
     const success = await saveConfig(false, activePlatform);
     $('save-message').textContent = success ? '当前平台的分组规则与共享质量等级阈值已保存。' : '未保存成功，请检查设置并重试。';
   });
   $('event-prev').addEventListener('click', () => { eventPage -= 1; renderEventPage(); });
   $('event-next').addEventListener('click', () => { eventPage += 1; renderEventPage(); });
+  $('event-account-filter').addEventListener('change', (event) => {
+    eventFilters.account = event.target.value;
+    eventPage = 1;
+    renderEventPage();
+  });
+  $('event-category-filter').addEventListener('change', (event) => {
+    eventFilters.category = event.target.value;
+    eventPage = 1;
+    renderEventPage();
+  });
+  $('event-keyword-filter').addEventListener('input', (event) => {
+    eventFilters.keyword = event.target.value;
+    eventPage = 1;
+    renderEventPage();
+  });
+  $('event-filter-reset').addEventListener('click', () => {
+    eventFilters = { account: '', category: '', keyword: '' };
+    setField('event-account-filter', '');
+    setField('event-category-filter', '');
+    setField('event-keyword-filter', '');
+    eventPage = 1;
+    renderEventPage();
+  });
+  $('runtime-account-events-prev').addEventListener('click', () => {
+    if (!detailAccountId) return;
+    accountEventPage -= 1;
+    renderAccountEvents({ id: detailAccountId });
+  });
+  $('runtime-account-events-next').addEventListener('click', () => {
+    if (!detailAccountId) return;
+    accountEventPage += 1;
+    renderAccountEvents({ id: detailAccountId });
+  });
 
   window.addEventListener('message', receiveMessage);
   window.addEventListener('pagehide', () => {
