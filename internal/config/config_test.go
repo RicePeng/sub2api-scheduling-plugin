@@ -6,6 +6,35 @@ import (
 	"testing"
 )
 
+func TestOperationalRulesSurviveNormalization(t *testing.T) {
+	c, err := Decode([]byte(`{
+		"rule":{"instant_eviction_hits":4},
+		"group_rules":{"good":{"instant_eviction_hits":2}},
+		"platform_fallback_limit":{"openai":0},
+		"platform_quality_grades":{"openai":{
+			"healthy":{"min_cache_ratio":0.92,"max_first_token_ms":7000},
+			"good":{"min_cache_ratio":0.85,"max_first_token_ms":12000},
+			"fair":{"min_cache_ratio":0.8,"max_first_token_ms":20000}
+		}},
+		"feishu_notify_enabled":true,
+		"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/fixture"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = Decode(c.JSON())
+	if err != nil {
+		t.Fatal(err)
+	}
+	openAI := c.GroupRule("openai", "good")
+	anthropic := c.GroupRule("anthropic", "good")
+	if openAI.InstantEvictionHits != 4 || anthropic.InstantEvictionHits != 4 ||
+		openAI.QualityGrades.Healthy.MinCacheRatio != .92 || anthropic.QualityGrades != DefaultQualityGrades() ||
+		c.FallbackLimit("openai") != 0 || c.FallbackLimit("anthropic") != 2 || !c.FeishuNotifyEnabled {
+		t.Fatal("platform overrides or common settings changed during normalization")
+	}
+}
+
 func TestDecodeDefaultsAndStrictInput(t *testing.T) {
 	c, err := Decode([]byte("{}"))
 	if err != nil || c.AutomationEnabled || !c.UpstreamRatesEnabled || c.PollSeconds != 60 || c.AccountIDs == nil ||

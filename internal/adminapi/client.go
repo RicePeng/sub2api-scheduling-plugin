@@ -131,13 +131,24 @@ type Window struct {
 	qualityRead             bool
 	qualityRows             []Usage
 	qualityOldest           Usage
+	qualityCursorLimited    bool
 	QualityScanLimitReached bool
 	MinInputTokens          int64
 	ExcludedSmallRequests   int
 	ExcludedUnknownRequests int
-	ErrorMetricsAvailable   bool
-	ErrorMetricsSource      string
-	ErrorRequests           int
+	PagesRead               int
+	UsageErrors             *UsageErrorMetrics
+}
+
+// UsageErrorMetrics describes the most recent observed usage rows, not errors
+// that the host never records. Each count requires complete coverage of its field.
+type UsageErrorMetrics struct {
+	Samples           int  `json:"samples"`
+	HTTPStatusSamples int  `json:"http_status_samples"`
+	ErrorFlagSamples  int  `json:"error_flag_samples"`
+	HTTP502           *int `json:"http_502,omitempty"`
+	HTTP5xx           *int `json:"http_5xx,omitempty"`
+	MarkedErrors      *int `json:"marked_errors,omitempty"`
 }
 
 // A QualityWindow contains consecutive eligible calls across the account.
@@ -184,13 +195,18 @@ func (w QualityWindow) RecentQualityEvictionWithSamples(size, hits int, cacheLim
 		return false, "", nil
 	}
 	for end := len(w.Recent); end >= size; end-- {
-		cacheHits, ttftHits := 0, 0
+		cacheHits, ttftHits, matched := 0, 0, 0
 		for _, sample := range w.Recent[end-size : end] {
-			if sample.CacheRatio < cacheLimit {
+			lowCache := sample.CacheRatio < cacheLimit
+			slowTTFT := sample.FirstTokenMs != nil && *sample.FirstTokenMs > ttftLimit
+			if lowCache {
 				cacheHits++
 			}
-			if sample.FirstTokenMs != nil && *sample.FirstTokenMs > ttftLimit {
+			if slowTTFT {
 				ttftHits++
+			}
+			if lowCache || slowTTFT {
+				matched++
 			}
 		}
 		if cacheHits >= hits {
@@ -198,6 +214,9 @@ func (w QualityWindow) RecentQualityEvictionWithSamples(size, hits int, cacheLim
 		}
 		if ttftHits >= hits {
 			return true, fmt.Sprintf("TTFT above %d ms hit %d/%d", ttftLimit, hits, size), append([]QualitySample{}, w.Recent[end-size:end]...)
+		}
+		if matched >= hits {
+			return true, "mixed", append([]QualitySample{}, w.Recent[end-size:end]...)
 		}
 	}
 	return false, "", nil
@@ -393,13 +412,21 @@ func (c *Client) RecentUsage(ctx context.Context, id int64, until time.Time) (Wi
 // RecentUsageSince keeps samples from before an explicit resume out of the new
 // evaluation window. Account quality windows use the same capacity-eligible calls for
 // both metrics and never treat management errors as usage.
-func (c *Client) RecentUsageSince(ctx context.Context, id int64, since, until time.Time, minInputTokens int64) (Window, error) {
+func (c *Client) RecentUsageSince(ctx context.Context, id int64, since, until time.Time, minInputTokens int64, cursors ...string) (Window, error) {
 	const sampleSize, pageSize, maxPages = config.QualityWindowRequests, 100, 50
-	w := Window{Complete: true, MinInputTokens: minInputTokens, ErrorMetricsSource: "宿主暂不提供"}
-	httpFieldSeen, isErrorFieldSeen := false, false
+	w := Window{Complete: true, MinInputTokens: minInputTokens}
+	var cursor Usage
+	if len(cursors) > 0 {
+		if at, id, ok := ParseSampleKey(cursors[0]); ok && !at.Before(since) && !at.After(until) {
+			cursor = Usage{CreatedAt: at, ID: id}
+		}
+	}
+	metrics := UsageErrorMetrics{}
+	var count502, count5xx, countMarked int
 	seen := map[int64]struct{}{}
 	var rolling qualitySamples
 	var previous Usage
+	cursorSeen := false
 	finish := func() {
 		w.FirstTokenComplete = w.Complete && rolling.ttftAvailable == sampleSize
 		if w.Complete {
@@ -432,6 +459,7 @@ func (c *Client) RecentUsageSince(ctx context.Context, id int64, since, until ti
 			Pages    *int     `json:"pages"`
 		}
 		query.Set("page", strconv.Itoa(page))
+		w.PagesRead++
 		if err := c.request(ctx, http.MethodGet, "/admin/usage", query, nil, &data); err != nil {
 			return fail(err, false)
 		}
@@ -469,21 +497,29 @@ func (c *Client) RecentUsageSince(ctx context.Context, id int64, since, until ti
 			if u.CreatedAt.After(until) {
 				continue
 			}
+			if cursor.ID == u.ID && u.CreatedAt.Equal(cursor.CreatedAt) {
+				cursorSeen = true
+			}
 			if w.AccountRate == nil && u.AccountRate != nil && validNumber(*u.AccountRate) {
 				w.AccountRate = u.AccountRate
 			}
 			w.qualityRows = append(w.qualityRows, u)
-			status := usageHTTPStatus(u)
-			if status != nil {
-				httpFieldSeen = true
-				if *status >= 500 {
-					w.ErrorRequests++
+			if metrics.Samples < pageSize {
+				metrics.Samples++
+				if status := usageHTTPStatus(u); status != nil {
+					metrics.HTTPStatusSamples++
+					if *status == 502 {
+						count502++
+					}
+					if *status >= 500 {
+						count5xx++
+					}
 				}
-			}
-			if u.IsError != nil {
-				isErrorFieldSeen = true
-				if *u.IsError && status == nil {
-					w.ErrorRequests++
+				if u.IsError != nil {
+					metrics.ErrorFlagSamples++
+					if *u.IsError {
+						countMarked++
+					}
 				}
 			}
 			if w.Requests < sampleSize && qualityRequestIdentity(u) {
@@ -511,7 +547,14 @@ func (c *Client) RecentUsageSince(ctx context.Context, id int64, since, until ti
 		if len(items) == pageSize && !advanced {
 			return fail(errors.New("用量分页未前进，未执行自动判定"), true)
 		}
+		// Still fetch the full new segment, including the partial window.
+		// Keep scanning past the cursor only if the rolling diagnostics need it.
+		reachedCursor := cursorSeen && w.Requests == sampleSize && metrics.Samples == pageSize
 		if reachedStart || len(items) < pageSize || (data.Pages != nil && page >= *data.Pages) {
+			break
+		}
+		if reachedCursor {
+			w.qualityCursorLimited = true
 			break
 		}
 		if page == maxPages {
@@ -523,20 +566,24 @@ func (c *Client) RecentUsageSince(ctx context.Context, id int64, since, until ti
 		}
 	}
 	w.qualityOldest, w.qualityRead = previous, true
-	if httpFieldSeen && isErrorFieldSeen && len(w.qualityRows) > 0 {
-		w.ErrorMetricsAvailable, w.ErrorMetricsSource = true, "宿主 usage"
-	} else {
-		w.ErrorRequests = 0
+	if metrics.Samples > 0 {
+		if metrics.HTTPStatusSamples == metrics.Samples {
+			metrics.HTTP502, metrics.HTTP5xx = &count502, &count5xx
+		}
+		if metrics.ErrorFlagSamples == metrics.Samples {
+			metrics.MarkedErrors = &countMarked
+		}
+		w.UsageErrors = &metrics
 	}
 	finish()
 	return w, nil
 }
 
 func usageHTTPStatus(u Usage) *int {
-	if u.HTTPStatus != nil && *u.HTTPStatus > 0 {
+	if u.HTTPStatus != nil && *u.HTTPStatus >= 100 && *u.HTTPStatus <= 599 {
 		return u.HTTPStatus
 	}
-	if u.StatusCode != nil && *u.StatusCode > 0 {
+	if u.StatusCode != nil && *u.StatusCode >= 100 && *u.StatusCode <= 599 {
 		return u.StatusCode
 	}
 	return nil
@@ -622,7 +669,8 @@ func (w *Window) SealQuality(since time.Time, after string, maxAges ...time.Dura
 		anchor = Usage{CreatedAt: at, ID: id}
 	}
 	w.QualityWindows = nil
-	known := !w.QualityScanLimitReached || (anchor.ID != 0 && !newerUsage(w.qualityOldest, anchor))
+	known := !(w.QualityScanLimitReached || w.qualityCursorLimited) ||
+		(anchor.ID != 0 && !newerUsage(w.qualityOldest, anchor))
 	current := QualityWindow{MinInputTokens: w.MinInputTokens, WindowKnown: known}
 	w.QualityCurrent = &current
 	if !known {
@@ -769,6 +817,9 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("管理 API 请求超时：%w", context.DeadlineExceeded)
+		}
 		return errors.New("管理 API 连接失败或超时")
 	}
 	defer response.Body.Close()
@@ -789,6 +840,9 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 		Data json.RawMessage `json:"data"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 8*1024*1024+1))
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("管理 API 响应超时：%w", context.DeadlineExceeded)
+	}
 	if err != nil || len(raw) > 8*1024*1024 || json.Unmarshal(raw, &envelope) != nil ||
 		envelope.Code == nil || *envelope.Code != 0 || len(envelope.Data) == 0 {
 		return errors.New("管理 API 响应无效或过大")

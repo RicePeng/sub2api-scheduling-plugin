@@ -93,7 +93,7 @@ func (s *Server) TestConfig(ctx context.Context, request *pluginv1.TestConfigReq
 	if err == nil && (c.AdminURL == "" || len(c.AccountIDs) == 0) {
 		err = errors.New("请先保存管理连接和至少一个账号 ID")
 	}
-	if err == nil && c.AutomationEnabled {
+	if err == nil && (c.AutomationEnabled || c.PreviewMode) {
 		err = s.engine.RequestPoll()
 		message := "已请求立即采集；本轮完成后重新开始自动请求倒计时"
 		if err != nil {

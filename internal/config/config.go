@@ -96,21 +96,30 @@ type AccountSetting struct {
 }
 
 type Config struct {
-	AdminURL                string                     `json:"admin_url"`
-	AdminAPIKey             string                     `json:"admin_api_key"`
-	AccountIDs              []int64                    `json:"account_ids"`
-	PollSeconds             int                        `json:"poll_seconds"`
-	WindowMinutes           int                        `json:"window_minutes"`
-	TimeoutSeconds          int                        `json:"timeout_seconds"`
-	UpstreamRatesEnabled    bool                       `json:"upstream_rates_enabled"`
-	AutomationEnabled       bool                       `json:"automation_enabled"`
-	ExecutorHostname        string                     `json:"executor_hostname"`
-	AccountSettings         []AccountSetting           `json:"account_settings"`
-	GroupPriorities         map[string]int             `json:"group_priorities"`
-	GroupRules              map[string]Rule            `json:"group_rules"`
-	PlatformGroupPriorities map[string]map[string]int  `json:"platform_group_priorities"`
-	PlatformGroupRules      map[string]map[string]Rule `json:"platform_group_rules"`
-	Rule                    Rule                       `json:"rule"`
+	AdminURL                 string                     `json:"admin_url"`
+	AdminAPIKey              string                     `json:"admin_api_key"`
+	AccountIDs               []int64                    `json:"account_ids"`
+	PollSeconds              int                        `json:"poll_seconds"`
+	WindowMinutes            int                        `json:"window_minutes"`
+	TimeoutSeconds           int                        `json:"timeout_seconds"`
+	AccountCollectionSeconds int                        `json:"account_collection_seconds"`
+	CycleCollectionSeconds   int                        `json:"cycle_collection_seconds"`
+	FeishuNotifyEnabled      bool                       `json:"feishu_notify_enabled"`
+	FeishuWebhook            string                     `json:"feishu_webhook,omitempty"`
+	FeishuSecret             string                     `json:"feishu_secret,omitempty"`
+	FeishuCooldownSeconds    int                        `json:"feishu_cooldown_seconds"`
+	UpstreamRatesEnabled     bool                       `json:"upstream_rates_enabled"`
+	AutomationEnabled        bool                       `json:"automation_enabled"`
+	PreviewMode              bool                       `json:"preview_mode"`
+	ExecutorHostname         string                     `json:"executor_hostname"`
+	AccountSettings          []AccountSetting           `json:"account_settings"`
+	GroupPriorities          map[string]int             `json:"group_priorities"`
+	GroupRules               map[string]Rule            `json:"group_rules"`
+	PlatformGroupPriorities  map[string]map[string]int  `json:"platform_group_priorities"`
+	PlatformGroupRules       map[string]map[string]Rule `json:"platform_group_rules"`
+	PlatformQualityGrades    map[string]QualityGrades   `json:"platform_quality_grades,omitempty"`
+	PlatformFallbackLimit    map[string]int             `json:"platform_fallback_limit,omitempty"`
+	Rule                     Rule                       `json:"rule"`
 }
 
 var groupIDs = []string{"always_on", "excellent", "good", "general", "reserve", "temporary"}
@@ -162,7 +171,7 @@ func Defaults() Config {
 		AccountIDs: []int64{}, AccountSettings: []AccountSetting{}, GroupPriorities: DefaultGroupPriorities(),
 		GroupRules:  groupRules,
 		PollSeconds: 60, WindowMinutes: 15, TimeoutSeconds: 15, UpstreamRatesEnabled: true,
-		Rule: rule,
+		Rule: rule, FeishuCooldownSeconds: 300, AccountCollectionSeconds: 20, CycleCollectionSeconds: 90,
 	}
 }
 
@@ -192,6 +201,7 @@ func Decode(raw []byte) (Config, error) {
 	}
 	c.AdminURL, c.AdminAPIKey = strings.TrimSpace(c.AdminURL), strings.TrimSpace(c.AdminAPIKey)
 	c.ExecutorHostname = strings.TrimSpace(c.ExecutorHostname)
+	c.FeishuWebhook = strings.TrimSpace(c.FeishuWebhook)
 	if c.AdminURL != "" {
 		u, err := url.Parse(c.AdminURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
@@ -212,6 +222,24 @@ func Decode(raw []byte) (Config, error) {
 	if c.PollSeconds < 15 || c.PollSeconds > 3600 || c.WindowMinutes < 1 || c.WindowMinutes > 1440 ||
 		c.TimeoutSeconds < 3 || c.TimeoutSeconds > 120 {
 		return c, errors.New("采集间隔须为 15–3600 秒，窗口为 1–1440 分钟，超时为 3–120 秒")
+	}
+	if c.AccountCollectionSeconds < 1 || c.AccountCollectionSeconds > 120 ||
+		c.CycleCollectionSeconds < c.AccountCollectionSeconds || c.CycleCollectionSeconds > 600 {
+		return c, errors.New("单账号采集超时须为 1–120 秒，整轮采集超时须在单账号超时与 600 秒之间")
+	}
+	if c.FeishuCooldownSeconds == 0 {
+		c.FeishuCooldownSeconds = 300
+	}
+	if c.FeishuCooldownSeconds < 30 || c.FeishuCooldownSeconds > 86400 {
+		return c, errors.New("飞书通知冷却时间须为 30–86400 秒")
+	}
+	if len(c.FeishuSecret) > 256 || strings.ContainsAny(c.FeishuSecret, "\r\n") {
+		return c, errors.New("飞书签名密钥无效")
+	}
+	if c.FeishuNotifyEnabled || c.FeishuWebhook != "" {
+		if err := validateFeishuWebhook(c.FeishuWebhook); err != nil {
+			return c, err
+		}
 	}
 	if len(c.AccountIDs) > 100 {
 		return c, errors.New("单个插件最多监控 100 个账号")
@@ -402,12 +430,43 @@ func Decode(raw []byte) (Config, error) {
 		}
 		c.PlatformGroupRules[platform] = rules
 	}
-	if c.AutomationEnabled {
+	for platform, grades := range c.PlatformQualityGrades {
+		if !validPlatform(platform) {
+			return c, errors.New("平台质量规则的平台标识无效")
+		}
+		if err := validateQualityGrades(grades); err != nil {
+			return c, err
+		}
+	}
+	for platform, limit := range c.PlatformFallbackLimit {
+		if !validPlatform(platform) || limit < 0 || limit > 2 {
+			return c, errors.New("平台托底次数须为 0–2")
+		}
+	}
+	if c.AutomationEnabled && c.PreviewMode {
+		return c, errors.New("调度预演与自动管理不能同时启用")
+	}
+	if c.AutomationEnabled || c.PreviewMode {
 		if c.AdminURL == "" || len(c.AccountIDs) == 0 || c.ExecutorHostname == "" {
 			return c, errors.New("自动管理需要管理连接、账号列表和唯一执行节点主机名")
 		}
 	}
 	return c, nil
+}
+
+var feishuHookPath = regexp.MustCompile(`^/open-apis/bot/v2/hook/[A-Za-z0-9_-]{1,128}$`)
+
+func validateFeishuWebhook(value string) error {
+	if value == "" {
+		return errors.New("启用飞书通知时必须填写机器人 Webhook")
+	}
+	u, err := url.Parse(value)
+	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "open.feishu.cn") ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" ||
+		!feishuHookPath.MatchString(u.Path) {
+		return errors.New("飞书 Webhook 必须是 open.feishu.cn 的 HTTPS 机器人地址")
+	}
+	return nil
 }
 
 // NormalizeRule applies the current defaults to configuration and stored policy.
@@ -524,10 +583,19 @@ func (c Config) GroupRule(platform, group string) Rule {
 		rule = scoped
 	}
 	rule.QualityGrades = c.Rule.QualityGrades
+	if grades, ok := c.PlatformQualityGrades[platform]; ok {
+		rule.QualityGrades = grades
+	}
 	if rule.QualityGrades == (QualityGrades{}) {
 		rule.QualityGrades = DefaultQualityGrades()
 	}
 	return rule
+}
+func (c Config) FallbackLimit(platform string) int {
+	if limit, ok := c.PlatformFallbackLimit[platform]; ok {
+		return limit
+	}
+	return 2
 }
 func (c Config) GroupPriority(platform, group string) int {
 	if group == "temporary" {

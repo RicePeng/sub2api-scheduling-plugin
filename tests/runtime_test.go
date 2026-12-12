@@ -25,19 +25,23 @@ import (
 
 type hostKV struct {
 	pluginv1.UnimplementedHostServiceServer
-	mu    sync.Mutex
-	value []byte
+	mu     sync.Mutex
+	values map[string][]byte
 }
 
 func (h *hostKV) KVGet(_ context.Context, r *pluginv1.KVGetRequest) (*pluginv1.KVGetResponse, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return &pluginv1.KVGetResponse{Found: len(h.value) > 0, Value: append([]byte{}, h.value...)}, nil
+	value, found := h.values[r.Namespace+"/"+r.Key]
+	return &pluginv1.KVGetResponse{Found: found, Value: append([]byte{}, value...)}, nil
 }
 func (h *hostKV) KVSet(_ context.Context, r *pluginv1.KVSetRequest) (*pluginv1.KVSetResponse, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.value = append([]byte{}, r.Value...)
+	if h.values == nil {
+		h.values = make(map[string][]byte)
+	}
+	h.values[r.Namespace+"/"+r.Key] = append([]byte{}, r.Value...)
 	return &pluginv1.KVSetResponse{}, nil
 }
 

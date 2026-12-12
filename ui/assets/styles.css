@@ -81,6 +81,13 @@ h1 { margin-top: 6px; font-size: 25px; line-height: 1.25; font-weight: 660; }
 .section-nav a.active::after { position: absolute; right: 0; bottom: -1px; left: 0; height: 2px; content: ""; background: var(--green); }
 .section-nav .tab-count { vertical-align: middle; }
 .section-nav .automation-action { flex: 0 0 auto; }
+.nav-monitor-actions { display: flex; align-items: center; gap: 6px; }
+.nav-monitor-actions button { white-space: nowrap; }
+#preview-panel { margin-bottom: 14px; }
+#view-rules .field { display: grid; gap: 5px; margin: 10px 0; }
+#view-rules .field input { width: 100%; }
+#runtime-retry-timeline { margin-top: 12px; }
+#platform-fallback-limit.rule-customized { border-color: var(--green); color: var(--green); background: var(--green-soft); }
 .platform-switch { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; font-size: 11px; color: var(--muted); }
 .platform-switch select { max-width: 155px; height: 32px; padding: 4px 6px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--surface); }
 .view { scroll-margin-top: 60px; }

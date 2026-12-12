@@ -66,7 +66,7 @@ func TestQualityGradeUsesRequestCountsAndRequiresSixteenQualifiedRequests(t *tes
 		window.Recent[i].FirstTokenMs = ptrInt64(60000)
 	}
 	summary := qualityGrade(rule.QualityGrades, window)
-	if summary.Key != "healthy" || summary.Excellent != 16 || summary.Good != 1 || summary.Abnormal != 3 || summary.Qualified != 17 {
+	if summary.Key != "healthy" || summary.Excellent != 16 || summary.Good != 1 || summary.Abnormal != 3 || summary.Qualified != 16 {
 		t.Fatalf("request-level counts did not select the highest grade: %+v", summary)
 	}
 	window.Recent[15].CacheRatio = .2

@@ -12,7 +12,7 @@
   const callGroups = groups.filter((group) => group.callable !== false);
   const qualityWindowSize = 20;
   const qualityAverageSize = qualityWindowSize;
-  const qualityAverageHint = '缓存比例取全部 20 次有效调用的均值；首字时间取全部 20 次有效调用的均值。均值仅作诊断，质量等级按请求逐条分档，默认至少 16 次达标。';
+  const qualityAverageHint = '缓存比例和首字时间均值仅作诊断。质量等级按每次有效调用的缓存与首字同时分档，默认至少 16 次达标。';
   const qualityGradeLabels = { healthy: '优秀', good: '良好', fair: '一般', abnormal: '异常', pending: '待评估' };
   const defaultQualityGrades = {
     healthy: { min_cache_ratio: .9, max_first_token_ms: 8000 },
@@ -38,6 +38,8 @@
   let platformGroupPriorities = {};
   let groupRules = Object.fromEntries(groups.map((group) => [group.id, defaultRule(group.id)]));
   let platformGroupRules = {};
+  let platformQualityGrades = {};
+  let platformFallbackLimits = {};
   let platformSelected = false;
 
   const $ = (id) => document.getElementById(id);
@@ -49,6 +51,8 @@
   let editingAccount = null;
   let removingAccount = null;
   let automationEnabled = false;
+  let previewMode = false;
+  const monitorEnabled = () => automationEnabled || previewMode;
   let samplingActive = false;
   let samplingRevision = 0;
   let samplingSession = '';
@@ -86,11 +90,19 @@
   const token = new URLSearchParams(window.location.hash.slice(1)).get('bridge_token') || '';
   const available = token !== '' && window.parent !== window;
   const defaults = { admin_url: '', admin_api_key: '', account_ids: [], poll_seconds: 60, window_minutes: 15,
+    preview_mode: false, account_collection_seconds: 20, cycle_collection_seconds: 90,
+    feishu_notify_enabled: false, feishu_webhook: '', feishu_secret: '', feishu_cooldown_seconds: 300,
     timeout_seconds: 15, upstream_rates_enabled: true, automation_enabled: false, executor_hostname: '',
     account_settings: [], group_priorities: { ...groupPriorityDefaults },
     group_rules: Object.fromEntries(groups.map((group) => [group.id, defaultRule(group.id)])), platform_group_priorities: {},
-    platform_group_rules: {}, rule: { ...defaultRule('general'), quality_grades: defaultQualityGrades } };
-  const savedQualityGrades = () => savedConfig?.rule.quality_grades || defaultQualityGrades;
+    platform_group_rules: {}, platform_quality_grades: {}, platform_fallback_limit: {},
+    rule: { ...defaultRule('general'), quality_grades: defaultQualityGrades } };
+  const savedQualityGrades = (platform = activePlatform) => savedConfig?.platform_quality_grades?.[platform] || savedConfig?.rule.quality_grades || defaultQualityGrades;
+  const ruleSettings = {
+    'account-collection-seconds': 'account_collection_seconds', 'cycle-collection-seconds': 'cycle_collection_seconds',
+    'feishu-notify-enabled': 'feishu_notify_enabled', 'feishu-webhook': 'feishu_webhook',
+    'feishu-secret': 'feishu_secret', 'feishu-cooldown-seconds': 'feishu_cooldown_seconds',
+  };
   const cachePercent = (ratio) => Number((ratio * 100).toPrecision(15));
   const msToSeconds = (value) => Number.isFinite(Number(value)) ? Number((Number(value) / 1000).toFixed(3)) : 0;
   const secondsToMs = (value) => Math.round(Number(value) * 1000);
@@ -114,7 +126,7 @@
       instant_eviction_hits: rule.instant_eviction_hits || 3, recovery_seconds: 0 };
   };
   const stateLabels = { paused: '异常停用', deprioritized: '异常停用', temporary: '临时组不调用', temporary_retry: '恢复退避中', recovery_wait: '重试到期 · 等待前序组', sampling: '等待采样',
-    needs_rate: '待设置倍率', group_wait: '等待前序组', exclusive_wait: '独占等待', unavailable: '不可调用',
+    needs_rate: '待设置倍率', group_wait: '等待前序组', collection_wait: '采集未完成', exclusive_wait: '独占等待', unavailable: '不可调用',
     account_error: '账号异常需人工处理', manual_change: '人工变更', unsupported: '不支持的账号', unknown: '等待采集', recovering: '恢复试运行', pending: '异常确认中',
     ready: '可调用', observing: '仅监控' };
   function accountState(account) {
@@ -141,6 +153,9 @@
     $('platform-select').value = activePlatform;
   }
   function renderRuleEditor() {
+    setQualityGradeFields(platformQualityGrades[activePlatform] || savedConfig?.rule.quality_grades || defaultQualityGrades);
+    setField('platform-fallback-limit', platformFallbackLimits[activePlatform] ?? 2);
+    renderQualityGradeLegend();
     setText('rules-platform', `${platformNames[activePlatform] || activePlatform} · 五组独立设置`);
     $('group-rules-list').replaceChildren(...callGroups.map((group, index) => {
       const rule = currentRule(group.id);
@@ -230,12 +245,12 @@
   function updateRuleInputs() {
     const instantEnabled = $('instant-eviction-enabled').checked;
     for (const id of ['instant-eviction-samples', 'instant-eviction-hits', 'instant-eviction-cache', 'instant-eviction-ttft']) {
-      $(id).disabled = !configLoaded || busy || !runtimeReady || automationEnabled || !instantEnabled;
+      $(id).disabled = !configLoaded || busy || !runtimeReady || monitorEnabled() || !instantEnabled;
     }
     for (const card of document.querySelectorAll('[data-rule-group]')) {
       const field = (name) => card.querySelector(`[data-field="${name}"]`);
       for (const [enabled, input] of [['rate-enabled', 'rate-maximum'], ['elite-enabled', 'elite-minimum'], ['elite-enabled', 'elite-cache-minimum'], ['elite-enabled', 'elite-ttft-maximum']]) {
-        if (field(input)) field(input).disabled = !configLoaded || busy || !runtimeReady || automationEnabled || !field(enabled).checked;
+        if (field(input)) field(input).disabled = !configLoaded || busy || !runtimeReady || monitorEnabled() || !field(enabled).checked;
       }
       for (const input of card.querySelectorAll('[data-field]')) {
         const customized = input.type === 'checkbox' ? String(input.checked) !== input.dataset.defaultValue
@@ -247,6 +262,21 @@
     for (const input of document.querySelectorAll('#quality-grade-fields input')) {
       input.classList.toggle('rule-customized', !input.value.trim() || input.valueAsNumber !== Number(input.dataset.defaultValue));
     }
+    $('platform-fallback-limit').classList.toggle('rule-customized', $('platform-fallback-limit').value !== '2');
+  }
+  function capturePlatformRules() {
+    const limit = $('platform-fallback-limit');
+    if (!limit.value || !limit.checkValidity()) {
+      limit.reportValidity();
+      throw new Error('托底次数须为 0–2 次。');
+    }
+    const grades = readQualityGradeFields();
+    captureRuleEditor();
+    const inherited = savedConfig?.rule.quality_grades || defaultQualityGrades;
+    if (sameData(grades, inherited)) delete platformQualityGrades[activePlatform];
+    else platformQualityGrades[activePlatform] = grades;
+    if (limit.valueAsNumber === 2) delete platformFallbackLimits[activePlatform];
+    else platformFallbackLimits[activePlatform] = limit.valueAsNumber;
   }
   function captureRuleEditor() {
     const rules = { ...platformGroupRules[activePlatform] };
@@ -345,9 +375,8 @@
 
   function fallbackStatusText(account) {
     if (!account?.fallback) return '';
-    const state = account.fallbackState || '待命';
-    const attempt = account.fallbackAttempt ? ` ${account.fallbackAttempt}/2` : '';
-    return `托底${state}${attempt}`;
+    if (account.fallbackLimit === 0 && (!account.fallbackState || account.fallbackState === '已停用')) return '托底已停用';
+    return `托底${account.fallbackState || '待命'}`;
   }
 
   function makeIdentity(account, draggable = false) {
@@ -398,12 +427,12 @@
   }
 
   function isUnavailable(account) {
-    return account.state === 'unsupported' || automationEnabled && !isCallable(account);
+    return account.state === 'unsupported' || monitorEnabled() && !isCallable(account);
   }
 
   function renderMonitorGroups() {
-    const collecting = automationEnabled && samplingActive;
-    setText('monitor-poll-label', collecting ? `每 ${savedConfig.poll_seconds} 秒采集` : automationEnabled ? '等待采样启动' : '采样未启用');
+    const collecting = monitorEnabled() && samplingActive;
+    setText('monitor-poll-label', collecting ? `每 ${savedConfig.poll_seconds} 秒采集` : monitorEnabled() ? '等待采样启动' : '采样未启用');
     const monitoredGroups = groups
       .map((group, index) => ({ group, rank: index, members: groupAccounts(group.id) }))
       .filter(({ members }) => members.length > 0);
@@ -552,22 +581,27 @@
   }
 
   function monitorCurrentWindows(account) {
+    if (['failed', 'unconfirmed', 'timeout', 'skipped'].includes(account.sampleState)) return [];
     const sampling = account.diagnostics?.sampling;
     return sampling ? [{ ...sampling, isCurrent: true }] : [];
   }
 
   function windowQualityGrade(window) {
-    const key = window?.quality_grade || window?.result;
-    if (key === 'unknown' || key === 'pending') return 'pending';
+    const key = window?.quality_grade;
     return Object.hasOwn(qualityGradeLabels, key) ? key : null;
   }
 
-  function windowQualityReason(window, key) {
-    if (window?.reason) return window.reason;
-    if (key === 'pending') return '等待完整窗口的首字样本。';
-    const qualified = Number.isInteger(window?.qualified_requests) ? window.qualified_requests : null;
-    const abnormal = Number.isInteger(window?.abnormal_requests) ? window.abnormal_requests : null;
-    return qualified !== null ? `${qualified}/${qualityWindowSize} 达标 · 异常 ${abnormal ?? 0}` : '已完成质量窗口';
+  function qualityCountText(key, { excellent, good, fair, abnormal, unknown }) {
+    if (key === 'pending') return unknown > 0 ? `首字缺失 ${unknown}` : '';
+    const counts = [excellent, good, fair, abnormal];
+    if (!counts.every(Number.isInteger) || counts.reduce((sum, n) => sum + n, 0) !== qualityWindowSize) return '';
+    const qualified = key === 'healthy' ? excellent : key === 'good' ? excellent + good : excellent + good + fair;
+    return `${qualified}/${qualityWindowSize} 达标 · 异常 ${abnormal}`;
+  }
+
+  function windowQualityCountText(window, key) {
+    return qualityCountText(key, { excellent: window.excellent_requests, good: window.good_requests,
+      fair: window.fair_requests, abnormal: window.abnormal_requests, unknown: window.unknown_requests });
   }
 
   function accountQualityGrade(account, collecting) {
@@ -575,35 +609,20 @@
     const runtimeGrade = Object.hasOwn(qualityGradeLabels, account.qualityGrade) ? account.qualityGrade : null;
     const previousWindow = monitorWindowHistory(account)[0];
     if (runtimeGrade) {
-      const counts = account.qualityCounts;
-      const cache = Number.isFinite(account.qualityGradeCacheRatio) ? ` · 缓存 ${(account.qualityGradeCacheRatio * 100).toFixed(1)}%` : '';
-      const detail = counts && Number.isInteger(counts.qualified)
-        ? `${counts.qualified}/${qualityWindowSize} 达标 · 异常 ${counts.abnormal || 0}${cache}` : '最近已完成质量窗口';
-      return { key: runtimeGrade, label: qualityGradeLabels[runtimeGrade] || '待评估', reason: runtimeGrade === 'pending' ? '等待完整窗口的首字样本。' : detail };
+      const detail = qualityCountText(runtimeGrade, account.qualityCounts || {});
+      const reason = detail || (runtimeGrade === 'pending' ? '等待完整窗口的首字样本。' : '最近已完成质量窗口');
+      return { key: runtimeGrade, label: qualityGradeLabels[runtimeGrade], reason };
     }
     const previousKey = windowQualityGrade(previousWindow);
     if (previousKey) {
-      return { key: previousKey, label: qualityGradeLabels[previousKey], reason: windowQualityReason(previousWindow, previousKey) };
+      const reason = windowQualityCountText(previousWindow, previousKey) || '最近已完成质量窗口';
+      return { key: previousKey, label: qualityGradeLabels[previousKey], reason };
     }
     const live = account.diagnostics?.sampling;
-    if (!runtimeGrade && live && live.window_known !== false &&
-      (Number(live.requests) < qualityWindowSize || Number(live.first_token_samples) < qualityWindowSize)) {
+    if (live && live.window_known !== false && Number(live.requests) < qualityWindowSize) {
       return { key: 'pending', label: '待评估', reason: `当前窗口未完成 ${Number(live.requests) || 0}/${qualityWindowSize} 次有效调用。` };
     }
-    const window = previousWindow;
-    const cache = window?.cache_ratio;
-    const ttft = window?.average_first_token_ms;
-    const hasMetrics = Number.isFinite(cache) && cache >= 0 && cache <= 1 &&
-      Number.isFinite(ttft) && ttft >= 0;
-    if (runtimeGrade === 'pending' || !runtimeGrade && !hasMetrics) {
-      return { key: 'pending', label: '待评估',
-        reason: '等待一个完整窗口的缓存和首字指标。采样不足不判为异常。' };
-    }
-    const grades = savedQualityGrades();
-    const key = runtimeGrade || rankedGrades.find((grade) =>
-      cache >= grades[grade].min_cache_ratio && ttft <= grades[grade].max_first_token_ms) || 'abnormal';
-    const reason = hasMetrics ? `最近完整窗口缓存 ${(cache * 100).toFixed(1)}% · 平均首字 ${(ttft / 1000).toFixed(1)} 秒` : '宿主报告的质量等级';
-    return { key, label: qualityGradeLabels[key], reason };
+    return { key: 'pending', label: '待评估', reason: '等待完整窗口的逐请求质量结果。' };
   }
 
   function makeSamplingExclusions(window) {
@@ -634,9 +653,10 @@
     }
     const unknown = window?.window_known === false;
     const progress = document.createElement('span');
-    progress.textContent = unknown ? '进度未知' : window ? `有效 ${count(window.requests)}/${qualityWindowSize}` : '等待采样';
+    const stateLabel = sampleStateLabel(account.sampleState);
+    progress.textContent = stateLabel || (unknown ? '进度未知' : window ? `有效 ${count(window.requests)}/${qualityWindowSize}` : '等待采样');
     cell.append(progress);
-    if (window && !unknown) cell.append(makeSamplingExclusions(window));
+    if (window && !unknown && !['failed', 'unconfirmed', 'timeout', 'skipped'].includes(account.sampleState)) cell.append(makeSamplingExclusions(window));
     return cell;
   }
 
@@ -646,7 +666,8 @@
     const cache = document.createElement('div');
     cache.className = 'monitor-cache';
     const unknown = window?.window_known === false;
-    const ratio = unknown ? null : Number.isFinite(window?.cache_ratio) ? window.cache_ratio * 100 : account.cache;
+    const ratio = unknown || (account.sampleState && account.sampleState !== 'collecting') ? null
+      : Number.isFinite(window?.cache_ratio) ? window.cache_ratio * 100 : account.sampleState ? null : account.cache;
     const sampleCount = window ? Number(window.requests) || 0 : Number(account.calls) || 0;
     const value = document.createElement('strong');
     value.textContent = !collecting ? '未采集' : Number.isFinite(ratio) && sampleCount > 0 ? `${ratio.toFixed(1)}%` : '—';
@@ -671,7 +692,12 @@
       return cell;
     }
     const unknown = window?.window_known === false;
-    const value = Number.isFinite(window?.average_first_token_ms) ? window.average_first_token_ms : account.averageFirstTokenMs;
+    if (account.sampleState && account.sampleState !== 'collecting') {
+      cell.textContent = '—';
+      return cell;
+    }
+    const value = Number.isFinite(window?.average_first_token_ms) ? window.average_first_token_ms
+      : account.sampleState ? null : account.averageFirstTokenMs;
     const samples = Number.isFinite(window?.first_token_samples) ? window.first_token_samples : account.firstTokenSamples;
     if (!unknown && Number.isFinite(value) && samples > 0) cell.textContent = `${Math.round(value)}ms`;
     else if (!unknown && samples > 0) cell.textContent = `样本不足 ${count(samples)}/${qualityWindowSize}`;
@@ -700,10 +726,17 @@
     const gradeKey = windowQualityGrade(window) || 'pending';
     const grade = document.createElement('span');
     grade.className = `quality-grade ${gradeKey}`;
-    grade.textContent = qualityGradeLabels[gradeKey] || '待评估';
-    grade.title = windowQualityReason(window, gradeKey);
+    const detail = windowQualityCountText(window, gradeKey);
+    grade.textContent = qualityGradeLabels[gradeKey];
+    grade.title = detail;
     grade.setAttribute('aria-label', `周期 ${position} 健康状态：${grade.textContent}`);
     periodCell.append(grade);
+    if (detail) {
+      const counts = document.createElement('small');
+      counts.className = 'monitor-window-label';
+      counts.textContent = detail;
+      periodCell.append(counts);
+    }
     if (position === 1) {
       const toggle = document.createElement('button');
       toggle.type = 'button';
@@ -784,7 +817,7 @@
 
   function makeEventAction(action, fallback) {
     const labels = { pause: '暂停调度', paused: '异常停用', priority: '同步优先级', ready: '开放调用', temporary: '临时组暂停',
-      group_wait: '等待前序组', exclusive_wait: '独占等待', unavailable: '宿主不可用', needs_rate: '等待倍率', pending: '异常确认中',
+      group_wait: '等待前序组', collection_wait: '采集未完成', exclusive_wait: '独占等待', unavailable: '宿主不可用', needs_rate: '等待倍率', pending: '异常确认中',
       deprioritize: '降低优先级', restored: '恢复调用', manual_change: '检测人工变更', skipped: '跳过动作',
       temporary_retry: '临时异常重试', account_error: '账号异常', account_repaired: '人工修复', recovery_wait: '等待恢复',
       recovery_trial: '恢复试运行', recovering: '恢复中', recovered: '恢复通过', fallback: '托底恢复', policy_wait: '策略等待',
@@ -991,6 +1024,23 @@
   }
 
   const unknownErrorCount = '宿主暂不提供，不能统计502';
+  const sampleStateLabel = (state) => ({ failed: '采集失败', timeout: '采集超时', skipped: '整轮超时 · 已跳过', unconfirmed: '进度未确认', no_samples: '暂无有效样本' })[state] || '';
+  function usageErrorText(metrics, sampleState) {
+    if (!metrics || !Number.isInteger(metrics.samples) || metrics.samples < 1) {
+      if (['failed', 'timeout', 'skipped'].includes(sampleState)) return '本轮未完成，未统计';
+      if (sampleState === 'no_samples') return '当前无用量记录';
+      return unknownErrorCount;
+    }
+    const parts = [];
+    if (Number.isInteger(metrics.http_502) && Number.isInteger(metrics.http_5xx)) {
+      parts.push(`502 ${metrics.http_502} · 5xx ${metrics.http_5xx}`);
+    } else {
+      parts.push(unknownErrorCount);
+    }
+    if (Number.isInteger(metrics.marked_errors)) parts.push(`错误标记 ${metrics.marked_errors}`);
+    parts.push(`本轮最近 ${metrics.samples} 条用量 · HTTP 字段 ${count(metrics.http_status_samples)}/${metrics.samples} · 错误标记字段 ${count(metrics.error_flag_samples)}/${metrics.samples}`);
+    return parts.join(' · ');
+  }
   const count = (value) => Number.isInteger(value) && value >= 0 ? value : '—';
   const runtimeTime = (value) => Number.isFinite(value) ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
   const duration = (seconds) => {
@@ -1024,33 +1074,40 @@
     const configuredPriority = groupPriority(account.group, account.platform);
     const fallback = fallbackStatusText(account);
     $('runtime-detail-group').textContent = `${group.name}${group.alwaysOn ? ' · 独立并行' : ''}${fallback ? ` · ${fallback}` : ''}`;
-    $('runtime-detail-host').textContent = !automationEnabled ? '未启用管理，调度由宿主控制'
+    $('runtime-detail-host').textContent = previewMode && account.resolved
+      ? `实际调度${account.schedulable ? '开启' : '关闭'}${account.availability ? ` · ${account.availability}` : ''}`
+      : !automationEnabled ? '未启用管理，调度由宿主控制'
       : resetSessionPending || !account.resolved ? '等待同步宿主状态'
         : account.availability || (account.state === 'account_error' ? '宿主账号状态为 error'
           : account.state === 'unavailable' ? account.reason || '宿主暂不可调用' : '未报告宿主异常');
     const rate = makeRatePair(account);
     $('runtime-detail-rate').textContent = [...rate.children].map((part) => part.textContent).join(' · ');
     $('runtime-detail-priority').textContent = `当前 ${!resetSessionPending && account.resolved && Number.isFinite(account.priority) ? account.priority : '待同步'} · 配置 ${configuredPriority}`;
-    const collecting = automationEnabled && samplingActive;
+    const collecting = monitorEnabled() && samplingActive;
     const rule = currentRule(account.group, account.platform);
     const grade = accountQualityGrade(account, collecting);
     const quality = $('runtime-detail-quality-grade');
     quality.textContent = grade.label;
     quality.className = `quality-grade ${grade.key}`;
     setText('runtime-detail-quality-basis', grade.reason);
-    const cache = Number.isFinite(account.cache) ? `${account.cache.toFixed(1)}%` : '—';
-    $('runtime-detail-cache').textContent = !collecting ? '未采集' : `${cache} · ${account.calls || 0} 次`;
+    const live = account.diagnostics?.sampling;
+    const samplingLabel = sampleStateLabel(account.sampleState);
+    const cacheRatio = account.sampleState ? Number.isFinite(live?.cache_ratio) ? live.cache_ratio * 100 : null : account.cache;
+    const cache = Number.isFinite(cacheRatio) ? `${cacheRatio.toFixed(1)}%` : '—';
+    setText('runtime-detail-sampling', !collecting ? '未采集' : samplingLabel || (live?.window_known
+      ? `有效 ${count(live.requests)}/${qualityWindowSize}` : '等待采样'));
+    $('runtime-detail-cache').textContent = !collecting ? '未采集' : samplingLabel ? '—' : `${cache} · ${(account.sampleState ? live?.requests : account.calls) || 0} 次`;
     const ttftLimit = account.firstTokenLimitReached ? ' · 已达 5000 条扫描上限' : '';
-    const ttftSamples = Number.isInteger(account.firstTokenSamples) ? account.firstTokenSamples : 0;
+    const ttftSamples = (account.sampleState ? live?.first_token_samples : account.firstTokenSamples) || 0;
     const ttftSampleProgress = `${ttftSamples} / ${qualityWindowSize}`;
-    const decisionAverage = account.averageFirstTokenMs;
-    const ttftReady = Number.isFinite(decisionAverage) && ttftSamples >= qualityWindowSize;
-    $('runtime-detail-ttft').textContent = !collecting ? '未采集' : ttftReady
+    const decisionAverage = account.sampleState ? live?.average_first_token_ms : account.averageFirstTokenMs;
+    const ttftReady = Number.isFinite(decisionAverage) && (account.sampleState ? ttftSamples > 0 : ttftSamples >= qualityWindowSize);
+    $('runtime-detail-ttft').textContent = !collecting ? '未采集' : samplingLabel ? '—' : ttftReady
       ? `${Math.round(decisionAverage)} ms · 当前窗口均值 · ${ttftSampleProgress}${ttftLimit}` : `样本不足 · ${ttftSampleProgress}${ttftLimit}`;
     setText('runtime-detail-filter', collecting ? `≥${tokenMinimum(account.minimumInputTokens ?? rule.min_input_tokens)} Token` : '未采集');
     const reason = collecting ? account.reason || account.availability : '';
     $('runtime-detail-reason').textContent = reason || '当前状态没有异常说明。';
-    const syncError = automationEnabled && !resetSessionPending ? account.syncError || '' : '';
+    const syncError = monitorEnabled() && !resetSessionPending ? account.syncError || '' : '';
     setText('runtime-detail-error', syncError);
     $('runtime-sync-error').hidden = !syncError;
     const recovery = $('runtime-detail-recovery');
@@ -1059,9 +1116,7 @@
     const runtime = collecting ? account.diagnostics : null;
     const checkQuality = !group.alwaysOn && group.callable !== false;
     $('runtime-diagnostics').hidden = !runtime;
-    const errorMetricsText = runtime?.errorRequests !== null && runtime?.errorRequests !== undefined
-      ? `${runtime.errorRequests} 次${runtime.errorMetricsSource ? ` · ${runtime.errorMetricsSource}` : ''}` : unknownErrorCount;
-    setText('runtime-detail-error-requests', errorMetricsText);
+    setText('runtime-detail-error-requests', usageErrorText(runtime?.usageErrors, account.sampleState));
     setText('runtime-detail-recovery-failure', runtime ? recoveryFailureLabel(runtime.recoveryFailureKind) : '—');
     setText('runtime-detail-status-since', runtimeTime(runtime?.statusSince));
     setText('runtime-detail-failure-kind', runtime ? ({ temporary: '宿主临时异常', quality: '质量异常', account: '账号异常', policy: '策略限制' })[runtime.failureKind] || '无' : '—');
@@ -1081,8 +1136,30 @@
       : group.alwaysOn ? '常用组不执行质量规则' : '临时组不参与调用');
     renderQualityWindows(account, collecting && group.callable !== false, rule, checkQuality);
     renderInstantEviction(runtime?.sampling, runtime?.instantTrigger);
-    $('runtime-detail-error-requests').title = runtime?.errorMetricsSource || '';
+    $('runtime-detail-error-requests').title = runtime?.usageErrors ? '仅统计宿主已返回的用量记录，不含未记入用量的请求；502 包含在 5xx 内。' : '';
     updateDetailRetry(account);
+    renderRetryTimeline(runtime);
+  }
+
+  function renderRetryTimeline(runtime) {
+    const next = runtime?.nextRetryAt;
+    const events = [
+      [runtime?.lastFailureAt, '最近故障'],
+      [runtime?.lastRecoveryAttemptAt, '最近恢复尝试'],
+      [runtime?.recoveryStartedAt, '试运行开始 · 等待一个完整质量窗口'],
+      [runtime?.trial ? null : next, Date.now() >= next ? '重试已到期 · 等待调度' : '预计重试'],
+    ].filter(([at]) => Number.isFinite(at)).sort(([left], [right]) => left - right);
+    $('runtime-retry-timeline').hidden = events.length === 0;
+    $('runtime-retry-timeline-list').replaceChildren(...events.map(([at, label]) => {
+      const row = document.createElement('li');
+      const heading = document.createElement('strong');
+      heading.textContent = label;
+      if (at === next && !runtime.trial) heading.id = 'runtime-retry-timeline-next';
+      const detail = document.createElement('p');
+      detail.textContent = `${runtimeTime(at)}${runtime.tier > 0 ? ` · 当前退避 ${runtime.tier} 级` : ''}`;
+      row.append(heading, detail);
+      return row;
+    }));
   }
 
   function recoveryFailureLabel(kind) {
@@ -1134,8 +1211,9 @@
     const entry = document.createElement('li');
     const heading = document.createElement('strong');
     const unknown = window.isCurrent && window.window_known === false;
-    const result = window.isCurrent ? unknown ? '未知' : '采样中' : ({ healthy: '优秀', good: '良好', fair: '一般', abnormal: '异常' })[window.result] || '未知';
-    heading.className = `monitor-window-label ${['healthy', 'good', 'fair', 'abnormal'].includes(window.result) ? window.result : 'unknown'}`;
+    const gradeKey = windowQualityGrade(window) || 'pending';
+    const result = window.isCurrent ? unknown ? '未知' : '采样中' : qualityGradeLabels[gradeKey];
+    heading.className = `monitor-window-label ${window.isCurrent ? 'unknown' : gradeKey}`;
     heading.textContent = `${window.isCurrent ? '当前窗口' : `窗口 ${index + 1}`} · ${result}`;
     entry.append(heading);
     if (!window.isCurrent) {
@@ -1163,16 +1241,15 @@
       note.textContent = '未完整扫描至封窗边界';
       entry.append(note);
     } else {
-      const grade = document.createElement('p');
-      grade.className = 'runtime-window-line runtime-window-grade';
-      const gradeKey = window.quality_grade || window.result || 'pending';
-      const qualified = Number.isInteger(window.qualified_requests) ? window.qualified_requests : null;
-      const abnormal = Number.isInteger(window.abnormal_requests) ? window.abnormal_requests : null;
-      const unknownSamples = Number.isInteger(window.unknown_requests) ? window.unknown_requests : null;
-      grade.textContent = gradeKey === 'pending' || gradeKey === 'unknown'
-        ? `待评估${unknownSamples ? ` · 首字缺失 ${unknownSamples}` : ''}`
-        : `${qualityGradeLabels[gradeKey] || gradeKey} · ${qualified ?? '—'}/${qualityWindowSize} 达标 · 异常 ${abnormal ?? '—'}`;
-      entry.append(grade);
+      if (!window.isCurrent) {
+        const counts = windowQualityCountText(window, gradeKey);
+        if (counts) {
+          const grade = document.createElement('p');
+          grade.className = 'runtime-window-line runtime-window-grade';
+          grade.textContent = `${result} · ${counts}`;
+          entry.append(grade);
+        }
+      }
       const metrics = document.createElement('p');
       metrics.className = 'runtime-window-line runtime-window-metrics';
       const ratio = Number.isFinite(window.cache_ratio) ? `${(window.cache_ratio * 100).toFixed(1)}%` : '—';
@@ -1269,10 +1346,11 @@
   }
 
   function updateDetailRetry(account) {
-    const runtime = automationEnabled && samplingActive ? account?.diagnostics : null;
+    const runtime = monitorEnabled() && samplingActive ? account?.diagnostics : null;
     let text = '—';
     if (Number.isFinite(runtime?.nextRetryAt)) {
       const seconds = (runtime.nextRetryAt - Date.now()) / 1000;
+      setText('runtime-retry-timeline-next', seconds > 0 ? '预计重试' : '重试已到期 · 等待调度');
       const start = Math.max(...[runtime.lastFailureAt, runtime.lastRecoveryAttemptAt, runtime.statusSince]
         .filter((at) => Number.isFinite(at) && at < runtime.nextRetryAt));
       const interval = Number.isFinite(start) && account.state !== 'recovery_wait'
@@ -1475,12 +1553,18 @@
   }
 
   function isCallable(account) {
+    if (previewMode) return account.resolved && account.type === 'apikey' && account.schedulable && !account.availability;
     return automationEnabled && account.group !== 'temporary' && account.schedulable &&
-      (['ready', 'sampling', 'pending'].includes(account.state) || account.diagnostics?.trial === true && account.state === 'recovering');
+      (['ready', 'sampling', 'pending'].includes(account.state) || account.state === 'collection_wait' && !account.availability ||
+        account.diagnostics?.trial === true && account.state === 'recovering');
   }
 
   function runtimeGroupState(account) {
     if (account.state === 'unsupported') return { key: 'unsupported', label: '不支持的账号' };
+    if (previewMode) {
+      if (!account.resolved) return { key: 'waiting', label: '等待读取宿主状态' };
+      return isCallable(account) ? { key: 'calling', label: '宿主可调用' } : { key: 'unavailable', label: '宿主不可调用' };
+    }
     if (!automationEnabled) return account.group === 'temporary' ? { key: 'inactive', label: '待定不调用' }
       : account.desiredSchedulable === false ? { key: 'stopped', label: '组内停止调用' } : { key: 'monitor', label: '未启用管理' };
     if (account.state === 'manual_change') return { key: 'manual', label: `手动操作 · 调度${account.schedulable ? '开启' : '关闭'}` };
@@ -1496,6 +1580,7 @@
     if (account.state === 'needs_rate') return { key: 'needs-rate', label: '倍率不可用' };
     if (account.state === 'sampling') return { key: 'sampling', label: account.schedulable ? '等待采样 · 可调用' : '等待采样 · 未开放' };
     if (account.state === 'observing') return { key: 'sampling', label: '等待本轮采样' };
+    if (account.state === 'collection_wait') return { key: 'sampling', label: isCallable(account) ? '采集未完成 · 可调用' : '采集未完成 · 未开放' };
     if (account.schedulable && account.state === 'ready') return { key: 'calling', label: '可调用' };
     if (account.state === 'group_wait') return { key: 'waiting', label: '等待前序组' };
     if (account.state === 'exclusive_wait') return { key: 'waiting', label: '独占等待' };
@@ -1513,7 +1598,7 @@
     $('overview-needs-rate').textContent = String(needsRate);
     const labels = { stable: '稳定', watch: '关注', degrading: '退化', frequent_switch: '频繁切换',
       anomaly_detected: '检测到异常', unavailable: '无可调用账号', idle: '未启动', standby: '待机',
-      error: '运行异常', unknown: '待确认' };
+      error: '运行异常', unknown: '待确认', preview: '调度预演' };
     const overall = $('overview-state');
     if (overall) {
       overall.textContent = labels[overallMonitoring.state] || '待确认';
@@ -1527,9 +1612,8 @@
     setText('overview-temporary-failures', count(metrics.temporary_failures ?? 0));
     setText('overview-fallback-count', count(metrics.fallback_count ?? 0));
     setText('overview-abnormal-ratio', Number.isFinite(metrics.abnormal_ratio) ? `${(metrics.abnormal_ratio * 100).toFixed(0)}%` : '—');
-    if (Number.isFinite(metrics.trend) === false && metrics.trend) {
-      overall.textContent = labels[metrics.trend] || labels[overallMonitoring.state] || '待确认';
-      overall.title = overallMonitoring.reason || '';
+    if (['stable', 'unknown'].includes(overallMonitoring.state) && ['watch', 'degrading'].includes(metrics.trend)) {
+      overall.textContent = labels[metrics.trend];
     }
     renderMonitoringTrend(metrics.history);
   }
@@ -1542,11 +1626,12 @@
       return;
     }
     const latest = points[points.length - 1];
+    const percent = (value) => Number.isFinite(value) ? `${Math.round(value * 100)}%` : '—';
     const charts = [
-      { icon: '↻', label: '窗口切换', value: latest.switch_count ?? 0, detail: '本周期确认的主调度切换', key: 'switch_count', colour: 'var(--blue)' },
-      { icon: '!', label: '恢复失败', value: latest.recovery_failures ?? 0, detail: '账号恢复尝试失败累计', key: 'recovery_failures', colour: 'var(--danger)' },
-      { icon: '⚠', label: '异常账号', value: latest.abnormal_accounts ?? 0, detail: `${latest.callable_accounts ?? 0} 个账号当前可调用`, key: 'abnormal_accounts', colour: 'var(--gold)' },
-      { icon: '●', label: '可调用', value: latest.callable_accounts ?? 0, detail: `${latest.abnormal_accounts ?? 0} 个账号异常`, key: 'callable_accounts', colour: 'var(--green)' },
+      { icon: '↻', label: '窗口切换', value: latest.switch_count ?? 0, detail: '统计窗口内主调度切换', key: 'switch_count', colour: 'var(--blue)' },
+      { icon: '▦', label: '账号总数', value: latest.managed_accounts ?? '—', detail: '全部平台的监控账号', key: 'managed_accounts', colour: 'var(--blue)' },
+      { icon: '⚠', label: '异常率', value: percent(latest.abnormal_ratio), detail: `${latest.abnormal_accounts ?? 0} 个账号异常`, key: 'abnormal_ratio', colour: 'var(--gold)' },
+      { icon: '●', label: '可调用率', value: percent(latest.callable_ratio), detail: `${latest.callable_accounts ?? 0} 个账号可调用`, key: 'callable_ratio', colour: 'var(--green)' },
     ];
     $('monitoring-trend-list').replaceChildren(...charts.map((chart) => {
       const item = document.createElement('li');
@@ -1570,10 +1655,12 @@
 
   function makeTrendChart(points, key, colour) {
     const width = 220, height = 42, padding = 3;
-    const values = points.slice(-30).map((point) => Number(point[key]) || 0);
+    const samples = points.filter((point) => Number.isFinite(point[key]) && Number.isFinite(Date.parse(point.time)));
+    const values = samples.map((point) => point[key]);
     if (!values.length) return document.createElement('span');
     const max = Math.max(1, ...values);
-    const x = (index) => values.length === 1 ? width / 2 : padding + index * (width - padding * 2) / (values.length - 1);
+    const start = Date.parse(samples[0].time), span = Date.parse(samples.at(-1).time) - start;
+    const x = (index) => span <= 0 ? width / 2 : padding + (Date.parse(samples[index].time) - start) * (width - padding * 2) / span;
     const y = (value) => height - padding - value / max * (height - padding * 2);
     const line = values.map((value, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)} ${y(value).toFixed(1)}`).join(' ');
     const area = `${line} L${x(values.length - 1).toFixed(1)} ${height - padding} L${x(0).toFixed(1)} ${height - padding} Z`;
@@ -1665,10 +1752,15 @@
   function updateAutomationGate() {
     const missing = accounts.filter((account) => account.group !== 'temporary' && effectiveRate(account) === null).length;
     const managementDisabled = !configLoaded || busy || !runtimeReady;
-    const settingsDisabled = managementDisabled || automationEnabled;
+    const settingsDisabled = managementDisabled || monitorEnabled();
     const accountConfigDisabled = managementDisabled;
     const button = $('automation-toggle');
-    button.disabled = managementDisabled || (!automationEnabled && (accounts.length === 0 || missing > 0));
+    button.disabled = managementDisabled || previewMode || (!automationEnabled && (accounts.length === 0 || missing > 0));
+    const previewButton = $('preview-toggle');
+    previewButton.disabled = managementDisabled || automationEnabled || (!previewMode && (!accounts.length || !savedConfig?.admin_url));
+    previewButton.textContent = previewMode ? '停止预演' : '调度预演';
+    previewButton.setAttribute('aria-pressed', String(previewMode));
+    $('preview-panel').hidden = !previewMode;
     button.textContent = automationEnabled ? '停止监控' : '启动监控';
     button.classList.toggle('is-on', automationEnabled);
     button.classList.toggle('is-off', !automationEnabled);
@@ -1678,10 +1770,10 @@
     $('new-account-id').disabled = accountConfigDisabled;
     $('add-account-button').disabled = accountConfigDisabled;
     for (const control of document.querySelectorAll('#view-rules input, #save-rules, #reset-rules, #sort-direction, #delete-account-confirm')) control.disabled = settingsDisabled;
-    for (const control of document.querySelectorAll('#edit-group, input[name="rate_mode"], #edit-fixed-rate, #edit-save-button, .row-edit')) control.disabled = accountConfigDisabled;
+    for (const control of document.querySelectorAll('#edit-group, #edit-fallback, input[name="rate_mode"], #edit-fixed-rate, #edit-save-button, .row-edit')) control.disabled = accountConfigDisabled;
     for (const control of document.querySelectorAll('.row-remove')) control.disabled = settingsDisabled;
     for (const control of document.querySelectorAll('#view-connection input, #save-config, #test-connection')) control.disabled = settingsDisabled;
-    for (const control of document.querySelectorAll('.row-schedule')) control.disabled = managementDisabled || automationEnabled || control.dataset.resolved !== 'true';
+    for (const control of document.querySelectorAll('.row-schedule')) control.disabled = settingsDisabled || control.dataset.resolved !== 'true';
     updateRuleInputs();
     updatePollControls();
   }
@@ -1801,6 +1893,8 @@
       [key, { ...defaultQualityGrades[key], ...gradeOverrides?.[key] }]));
     config.platform_group_priorities = isObject(value.platform_group_priorities) ? copy(value.platform_group_priorities) : {};
     config.platform_group_rules = isObject(value.platform_group_rules) ? copy(value.platform_group_rules) : {};
+    config.platform_quality_grades = isObject(value.platform_quality_grades) ? copy(value.platform_quality_grades) : {};
+    config.platform_fallback_limit = isObject(value.platform_fallback_limit) ? copy(value.platform_fallback_limit) : {};
     return config;
   }
   function setField(id, value) {
@@ -1822,18 +1916,18 @@
   }
   function applyConfig(value) {
     const config = normalizeConfig(value);
-    if (savedConfig?.automation_enabled !== config.automation_enabled) {
-      resetSessionPending = configLoaded && config.automation_enabled === true;
+    if (savedConfig?.automation_enabled !== config.automation_enabled || savedConfig?.preview_mode !== config.preview_mode) {
+      resetSessionPending = configLoaded && (config.automation_enabled || config.preview_mode);
       samplingRevision++;
       samplingActive = false;
       runtimePolling = false;
       nextPollAt = null;
       accounts = accounts.map(clearAccountSession);
+      renderPreview(null);
     }
     savedConfig = copy(config);
-    setQualityGradeFields(savedQualityGrades());
-    renderQualityGradeLegend();
-    if (config.admin_api_key) secrets.add(config.admin_api_key);
+    for (const secret of [config.admin_api_key, config.feishu_webhook, config.feishu_secret]) if (secret) secrets.add(secret);
+    for (const [id, key] of Object.entries(ruleSettings)) setField(id, config[key]);
     renderEventAccountFilter();
     setField('admin-url', config.admin_url);
     setField('admin-api-key', config.admin_api_key);
@@ -1857,7 +1951,10 @@
     platformGroupPriorities = copy(config.platform_group_priorities);
     groupRules = copy(config.group_rules);
     platformGroupRules = copy(config.platform_group_rules);
+    platformQualityGrades = copy(config.platform_quality_grades || {});
+    platformFallbackLimits = copy(config.platform_fallback_limit || {});
     automationEnabled = Boolean(config.automation_enabled);
+    previewMode = Boolean(config.preview_mode);
     const settingByID = new Map((Array.isArray(config.account_settings) ? config.account_settings : [])
       .filter((setting) => setting && setting.account_id != null).map((setting) => [String(setting.account_id), setting]));
     const configured = new Set(config.account_ids.map(String));
@@ -1888,19 +1985,51 @@
     updateAutomationGate();
   }
   function readConfig(rulePlatform = null) {
-    const qualityGrades = rulePlatform === null ? savedQualityGrades() : readQualityGradeFields();
-    captureRuleEditor();
+    if (rulePlatform !== null) capturePlatformRules();
+    const config = savedConfig || defaults;
+    const settings = {};
+    for (const [id, key] of Object.entries(ruleSettings)) {
+      const input = $(id);
+      if (rulePlatform === null) settings[key] = config[key];
+      else if (input.type === 'checkbox') settings[key] = input.checked;
+      else if (input.type === 'password') settings[key] = id === 'feishu-webhook' ? input.value.trim() : input.value;
+      else {
+        if (!input.value || !input.checkValidity()) {
+          input.reportValidity();
+          throw new Error('请检查采集时限和飞书冷却参数。');
+        }
+        settings[key] = input.valueAsNumber;
+      }
+    }
+    if (settings.cycle_collection_seconds < settings.account_collection_seconds) throw new Error('整轮采集上限不能小于单账号采集上限。');
+    if (settings.feishu_notify_enabled && !settings.feishu_webhook) throw new Error('请填写飞书机器人 Webhook。');
+    const platformRules = (saved, drafts) => {
+      const result = copy(saved || {});
+      if (rulePlatform !== null) {
+        if (Object.hasOwn(drafts, rulePlatform)) result[rulePlatform] = copy(drafts[rulePlatform]);
+        else delete result[rulePlatform];
+      }
+      return result;
+    };
     for (const id of ['poll-seconds', 'timeout-seconds']) {
       if (!$(id).value.trim() || !$(id).checkValidity()) { $(id).reportValidity(); throw new Error('请填写有效的采集间隔和请求超时。'); }
     }
     const ids = accounts.map((account) => Number(account.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
+    const rule = copy(config.rule);
+    if (rulePlatform !== null) {
+      const source = platformGroupRules[rulePlatform].excellent;
+      for (const key of Object.keys(source)) {
+        if (key.startsWith('instant_eviction_')) rule[key] = source[key];
+      }
+    }
     const invalid = accounts.filter((account) => account.group !== 'temporary' && account.rateMode === 'fixed' && !Number.isFinite(account.fixedRate));
     if (invalid.length) throw new Error(`以下账号进入调用组前必须填写固定倍率：${invalid.map((account) => account.id).join('、')}`);
     return {
       admin_url: $('admin-url').value.trim(), admin_api_key: $('admin-api-key').value.trim(), account_ids: ids,
       poll_seconds: Number($('poll-seconds').value) || 60, window_minutes: Number($('window-minutes').value) || 15,
       timeout_seconds: Number($('timeout-seconds').value) || 15, upstream_rates_enabled: true,
-      automation_enabled: automationEnabled, executor_hostname: savedConfig?.executor_hostname || runtimeHostname || '',
+      ...settings, automation_enabled: automationEnabled, preview_mode: previewMode,
+      executor_hostname: savedConfig?.executor_hostname || runtimeHostname || '',
       account_settings: accounts.map((account) => ({ account_id: Number(account.id), group: groupFor(account.group)?.id || 'temporary',
         platform: account.platform === 'unknown' ? '' : account.platform,
         rate_mode: account.rateMode === 'fixed' ? 'fixed' : 'upstream',
@@ -1908,26 +2037,31 @@
         ...(typeof account.desiredSchedulable === 'boolean' ? { desired_schedulable: account.desiredSchedulable } : {}),
         ...(Number.isFinite(account.fixedRate) ? { fixed_rate: account.fixedRate } : {}) })),
       group_priorities: copy(baseGroupPriorities), group_rules: copy(groupRules),
-      platform_group_priorities: copy(rulePlatform ? { ...savedConfig.platform_group_priorities, [rulePlatform]: platformGroupPriorities[rulePlatform] } : platformGroupPriorities),
-      platform_group_rules: copy(rulePlatform ? { ...savedConfig.platform_group_rules, [rulePlatform]: platformGroupRules[rulePlatform] } : platformGroupRules),
-      rule: { ...defaults.rule, ...(savedConfig?.rule || {}), quality_grades: qualityGrades },
+      platform_group_priorities: platformRules(config.platform_group_priorities, platformGroupPriorities),
+      platform_group_rules: platformRules(config.platform_group_rules, platformGroupRules),
+      platform_quality_grades: platformRules(config.platform_quality_grades, platformQualityGrades),
+      platform_fallback_limit: platformRules(config.platform_fallback_limit, platformFallbackLimits),
+      rule,
     };
   }
   async function saveConfig(test = false, rulePlatform = null) {
     if (!configLoaded || busy || disposed) return false;
     try {
       const config = readConfig(rulePlatform);
-      const drafts = rulePlatform ? { rules: copy(platformGroupRules), priorities: copy(platformGroupPriorities) } : null;
-      if (config.automation_enabled && (!config.admin_url || !config.admin_api_key || !config.executor_hostname)) throw new Error('请先保存管理连接并等待运行状态就绪。');
+      const drafts = [platformGroupRules, platformGroupPriorities, platformQualityGrades, platformFallbackLimits].map(copy);
+      if ((config.automation_enabled || config.preview_mode) && (!config.admin_url || !config.admin_api_key || !config.executor_hostname)) throw new Error('请先保存管理连接并等待运行状态就绪。');
+      for (const secret of [config.admin_api_key, config.feishu_webhook, config.feishu_secret]) if (secret) secrets.add(secret);
       busy = true;
       updateAddAccountControls();
       const response = await request('config.save', { config });
       applyConfig(response.config);
-      if (drafts) {
-        platformGroupRules = { ...drafts.rules, [rulePlatform]: platformGroupRules[rulePlatform] };
-        platformGroupPriorities = { ...drafts.priorities, [rulePlatform]: platformGroupPriorities[rulePlatform] };
-        renderRuleEditor();
+      const applied = [platformGroupRules, platformGroupPriorities, platformQualityGrades, platformFallbackLimits];
+      for (const [index, draft] of drafts.entries()) {
+        for (const [platform, value] of Object.entries(draft)) {
+          if (platform !== rulePlatform) applied[index][platform] = value;
+        }
       }
+      renderRuleEditor();
       showMessage(test ? '配置已保存，正在测试管理连接。' : !config.admin_url && config.account_ids.length
         ? '账号 ID 已保存。请配置管理连接以读取账号信息。' : '配置已保存，后台将按新设置采集。', 'success');
       if (test) {
@@ -1959,8 +2093,9 @@
     return { id, name: safeText(raw.name, `账号 ${id}`), baseUrl: safeHttpURL(raw.base_url) || previous?.baseUrl || '',
       platform: raw.platform || previous?.platform || setting?.platform || 'unknown', type: raw.type,
       availability: samplingActive ? safeText(raw.availability_reason, '') : '',
-      group: groupFor(setting?.group)?.id || previous?.group || 'temporary', fallback: raw.fallback === true || setting?.fallback === true || previous?.fallback === true,
-      fallbackState: samplingActive ? safeText(raw.fallback_state, '') : previous?.fallbackState || '', fallbackAttempt: samplingActive ? Number(raw.fallback_attempt) || 0 : previous?.fallbackAttempt || 0,
+      group: groupFor(setting?.group)?.id || previous?.group || 'temporary', fallback: hasSetting ? setting.fallback === true : raw.fallback === true,
+      fallbackState: samplingActive ? safeText(raw.fallback_state, '') : '',
+      fallbackLimit: Number.isInteger(raw.fallback_limit) ? raw.fallback_limit : savedConfig?.platform_fallback_limit?.[raw.platform],
       status: ['paused', 'deprioritized', 'manual_change'].includes(state) ? 'exception' : 'ready',
       fixedRate: shownFixed, desiredSchedulable, resolved: raw.read_ok === true,
       accountRate: local, upstreamRate: upstream, cache: samplingActive && Number.isFinite(raw.cache_ratio) ? raw.cache_ratio * 100 : null,
@@ -1968,18 +2103,18 @@
       minimumInputTokens: samplingActive && Number.isInteger(raw.min_input_tokens) ? raw.min_input_tokens : null,
       excludedSmall: samplingActive && Number.isInteger(raw.excluded_small_requests) && raw.excluded_small_requests >= 0 ? raw.excluded_small_requests : null,
       excludedUnknown: samplingActive && Number.isInteger(raw.excluded_unknown_requests) && raw.excluded_unknown_requests >= 0 ? raw.excluded_unknown_requests : null,
+      sampleState: samplingActive ? raw.sample_state : null,
       rateMode: shownMode, reason: samplingActive ? safeText(raw.reason, '') : '',
       qualityGrade: samplingActive ? raw.quality_grade : null,
-      qualityGradeCacheRatio: samplingActive ? raw.quality_grade_cache_ratio : null,
       qualityCounts: samplingActive ? {
-        excellent: Number(raw.quality_excellent_requests) || 0, good: Number(raw.quality_good_requests) || 0,
-        fair: Number(raw.quality_fair_requests) || 0, abnormal: Number(raw.quality_abnormal_requests) || 0,
-        unknown: Number(raw.quality_unknown_requests) || 0, qualified: Number(raw.quality_qualified_requests) || 0,
+        excellent: raw.quality_excellent_requests, good: raw.quality_good_requests,
+        fair: raw.quality_fair_requests, abnormal: raw.quality_abnormal_requests,
+        unknown: raw.quality_unknown_requests,
       } : null,
       averageFirstTokenMs: samplingActive && Number.isFinite(raw.average_first_token_ms) ? raw.average_first_token_ms : null, firstTokenSamples: samplingActive ? Number(raw.first_token_samples) || 0 : 0,
       firstTokenLimitReached: samplingActive && raw.first_token_limit_reached === true,
       state, schedulable: raw.schedulable, priority: Number.isFinite(raw.priority) ? raw.priority : null,
-      syncError: automationEnabled && !resetSessionPending && (samplingActive || raw.state === 'unknown' && raw.read_ok === false) ? safeText(raw.error, '') : '',
+      syncError: monitorEnabled() && !resetSessionPending && (samplingActive || raw.state === 'unknown' && raw.read_ok === false) ? safeText(raw.error, '') : '',
       diagnostics: samplingActive ? normalizeDiagnostics(raw, true) : null };
   }
   function normalizeDiagnostics(raw, active) {
@@ -2000,10 +2135,25 @@
       lastFailureAt: Date.parse(raw.last_failure_at), lastRecoveryAttemptAt: Date.parse(raw.last_recovery_attempt_at),
       nextRetryAt: Date.parse(raw.next_retry_at), tier: raw.degradation_level, trial: raw.recovery_trial === true,
       recoveryStartedAt: Date.parse(raw.recovery_started_at),
-      errorRequests: raw.error_metrics_available === true && Number.isInteger(raw.error_requests) && raw.error_requests >= 0 ? raw.error_requests : null,
-      errorMetricsSource: active ? raw.error_metrics_source || '' : '',
+      usageErrors: active ? raw.usage_errors : null,
       recoveryFailureKind: active ? raw.recovery_failure_kind || '' : '',
     };
+  }
+  function renderPreview(snapshot) {
+    const ready = snapshot?.mode === 'preview' && snapshot.sampling_active === true;
+    const actions = ready && Array.isArray(snapshot.preview_actions) ? snapshot.preview_actions : [];
+    $('preview-empty').hidden = actions.length > 0;
+    setText('preview-empty', ready ? '本轮没有预计变更' : snapshot?.error ? safeText(snapshot.error) : '等待首轮预演');
+    const labels = { open: '预计开启', close: '预计关闭', recovery: '预计恢复试运行', priority: '预计调整优先级', clear: '预计清理宿主临时异常' };
+    $('preview-actions').replaceChildren(...actions.map((action) => {
+      const item = document.createElement('li');
+      const title = document.createElement('strong');
+      title.textContent = `${safeText(action.name, '账号')} #${action.account_id} · ${labels[action.action] || '预计调整'}${action.action === 'priority' ? ` → ${action.value}` : ''}`;
+      const detail = document.createElement('p');
+      detail.textContent = [platformNames[action.platform] || safeText(action.platform, ''), safeText(action.reason, '')].filter(Boolean).join(' · ');
+      item.append(title, detail);
+      return item;
+    }));
   }
   function renderStatus(result) {
     let snapshot;
@@ -2015,9 +2165,11 @@
     const wasSampling = samplingActive;
     const session = typeof snapshot.sampling_since === 'string' ? snapshot.sampling_since : '';
     const sessionChanged = session && session !== samplingSession;
-    if (resetSessionPending && session && session !== samplingSession) resetSessionPending = false;
+    const modeMatches = monitorEnabled() && snapshot.mode === (previewMode ? 'preview' : 'automatic');
+    if (resetSessionPending && modeMatches && session && session !== samplingSession) resetSessionPending = false;
+    if (resetSessionPending && snapshot.mode === 'error') resetSessionPending = false;
     if (!resetSessionPending && session) samplingSession = session;
-    samplingActive = savedConfig?.automation_enabled === true && !resetSessionPending && snapshot.sampling_active === true;
+    samplingActive = modeMatches && !resetSessionPending && snapshot.sampling_active === true;
     runtimePolling = !resetSessionPending && snapshot.polling === true;
     const next = Date.parse(snapshot.next_poll);
     nextPollAt = !resetSessionPending && Number.isFinite(next) ? next : null;
@@ -2038,13 +2190,24 @@
     });
     const accountsChanged = nextAccounts.length !== accounts.length || nextAccounts.some((account, index) => account !== accounts[index]);
     if (accountsChanged) accounts = nextAccounts;
-    setText('runtime-mode', ({ unconfigured: '未配置', monitoring: '仅监控', automatic: '自动管理', standby: '待机', error: '运行异常' })[snapshot.mode] || '未知');
+    setText('runtime-mode', ({ unconfigured: '未配置', monitoring: '仅监控', automatic: '自动管理', preview: '调度预演', standby: '待机', error: '运行异常' })[snapshot.mode] || '未知');
     setText('runtime-storage', snapshot.storage_ready ? '可用' : '未就绪');
     const version = runtimeReady ? safeText(snapshot.version).replace(/^v/, '') : '';
     setText('runtime-version', version || '未知');
     if (version) setText('top-version', `v${version}`);
     setText('runtime-last-poll', snapshot.last_poll ? new Date(snapshot.last_poll).toLocaleString('zh-CN', { hour12: false }) : '尚未采集');
     setText('runtime-next-poll', snapshot.next_poll ? new Date(snapshot.next_poll).toLocaleString('zh-CN', { hour12: false }) : '未知');
+    const collection = samplingActive ? snapshot.collection : null;
+    setText('runtime-collection', collection
+      ? `${count(collection.duration_ms)} ms · 用量 ${count(collection.usage_pages)} 页${collection.slowest_account_id
+        ? ` · 最慢 #${collection.slowest_account_id}（${count(collection.slowest_duration_ms)} ms）` : ''} · 超时 ${count(collection.timeout_accounts)} · 跳过 ${count(collection.skipped_accounts)}` : '—');
+    const delivery = snapshot.feishu_delivery;
+    setText('runtime-feishu-delivery', !savedConfig?.feishu_notify_enabled ? '未启用'
+      : previewMode ? '预演暂停通知' : delivery
+        ? `${safeText(delivery.message)} · ${runtimeTime(Date.parse(delivery.time))}` : '暂无投递');
+    $('snapshot-error').hidden = !snapshot.snapshot_error;
+    setText('snapshot-error', safeText(snapshot.snapshot_error, ''));
+    if (previewMode) renderPreview(samplingActive || snapshot.mode === 'error' ? snapshot : null);
     setText('runtime-automation-state', automationEnabled ? '已启用' : '未启用');
     if (snapshot.error) showMessage(safeText(snapshot.error), 'error');
     const eventsChanged = renderEvents(snapshot.events);
@@ -2082,11 +2245,11 @@
     const button = $('manual-poll');
     if (!button) return;
     const requesting = manualRequestBusy || runtimePolling;
-    button.disabled = !available || !configLoaded || !runtimeReady || !automationEnabled || busy || requesting || resetSessionPending;
-    button.textContent = requesting && automationEnabled ? '请求中…' : '手动请求';
-    button.title = automationEnabled ? '立即采集本轮监控数据，不重置样本或修改配置' : '启用监控后可手动请求采集';
+    button.disabled = !available || !configLoaded || !runtimeReady || !monitorEnabled() || busy || requesting || resetSessionPending;
+    button.textContent = requesting && monitorEnabled() ? '请求中…' : '手动请求';
+    button.title = monitorEnabled() ? '立即采集本轮监控数据' : '启用监控后可手动请求采集';
     let label = '未启用请求';
-    if (automationEnabled) {
+    if (monitorEnabled()) {
       if (requesting) label = '正在请求…';
       else if (nextPollAt !== null) {
         const seconds = Math.max(0, Math.ceil((nextPollAt - Date.now()) / 1000));
@@ -2164,7 +2327,7 @@
 
   $('sort-direction').addEventListener('change', renderGroups);
   $('platform-select').addEventListener('change', (event) => {
-    try { if (configLoaded) captureRuleEditor(); }
+    try { if (configLoaded && !monitorEnabled()) capturePlatformRules(); }
     catch (error) { $('platform-select').value = activePlatform; showMessage(error.message, 'error'); return; }
     activePlatform = event.target.value;
     platformSelected = true;
@@ -2279,6 +2442,13 @@
     if (!await saveConfig(false)) automationEnabled = previous;
     renderGroups();
   });
+  $('preview-toggle').addEventListener('click', async () => {
+    if ($('preview-toggle').disabled) return;
+    const previous = previewMode;
+    previewMode = !previewMode;
+    if (!await saveConfig(false)) previewMode = previous;
+    renderGroups();
+  });
   $('test-connection').addEventListener('click', () => saveConfig(true));
   $('manual-poll').addEventListener('click', requestManualPoll);
   $('save-config').addEventListener('click', () => saveConfig(false));
@@ -2287,6 +2457,7 @@
   initializeQualityGradeFields();
   renderQualityGradeLegend();
   $('quality-grade-fields').addEventListener('input', updateRuleInputs);
+  $('platform-fallback-limit').addEventListener('input', updateRuleInputs);
   for (const id of ['instant-eviction-enabled', 'instant-eviction-samples', 'instant-eviction-hits', 'instant-eviction-cache', 'instant-eviction-ttft']) {
     const control = $(id);
     control.addEventListener('input', updateRuleInputs);
@@ -2303,13 +2474,14 @@
     setField('instant-eviction-hits', 3);
     setField('instant-eviction-cache', 50);
     setField('instant-eviction-ttft', 60);
-    setQualityGradeFields(defaultQualityGrades);
+    setQualityGradeFields(savedConfig?.rule.quality_grades || defaultQualityGrades);
+    setField('platform-fallback-limit', 2);
     updateRuleInputs();
-    $('save-message').textContent = `${platformNames[activePlatform] || activePlatform} 的分组规则与共享质量等级阈值已恢复默认，保存后生效。`;
+    $('save-message').textContent = `${platformNames[activePlatform] || activePlatform} 的规则已恢复默认，保存后生效。`;
   });
   $('save-rules').addEventListener('click', async () => {
     const success = await saveConfig(false, activePlatform);
-    $('save-message').textContent = success ? '当前平台的分组规则与共享质量等级阈值已保存。' : '未保存成功，请检查设置并重试。';
+    $('save-message').textContent = success ? '当前平台规则、采集和告警设置已保存。' : '未保存成功，请检查设置并重试。';
   });
   $('event-prev').addEventListener('click', () => { eventPage -= 1; renderEventPage(); });
   $('event-next').addEventListener('click', () => { eventPage += 1; renderEventPage(); });

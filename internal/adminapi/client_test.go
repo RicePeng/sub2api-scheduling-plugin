@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -412,48 +413,90 @@ func TestRecentQualityEvictionUsesNewestFiveRequestWindow(t *testing.T) {
 
 func TestRecentUsageCountsHostProvidedHTTPErrors(t *testing.T) {
 	now := time.Now().UTC()
-	handler := func(status int) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
-				"items": []map[string]any{{"id": int64(1), "account_id": int64(7), "model": "m",
-					"request_type": "stream", "created_at": now.Add(-time.Minute), "input_tokens": 50000,
-					"cache_creation_tokens": 0, "cache_read_tokens": 40000, "http_status": status, "is_error": status >= 500}},
-				"page": 1, "page_size": 100, "pages": 1}})
-		})
-	}
+	num := func(n int) *int { return &n }
 	for _, test := range []struct {
-		name       string
-		handler    http.Handler
-		available  bool
-		errorCount int
+		name string
+		rows []map[string]any
+		want UsageErrorMetrics
 	}{
-		{"host reports 502", handler(502), true, 1},
-		{"host reports 200", handler(200), true, 0},
-		{"host omits status", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
-				"items": []map[string]any{{"id": int64(1), "account_id": int64(7), "model": "m",
-					"request_type": "stream", "created_at": now.Add(-time.Minute), "input_tokens": 50000,
-					"cache_creation_tokens": 0, "cache_read_tokens": 40000}},
-				"page": 1, "page_size": 100, "pages": 1}})
-		}), false, 0},
-		{"host reports only one signal", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
-				"items": []map[string]any{{"id": int64(1), "account_id": int64(7), "model": "m",
-					"request_type": "stream", "created_at": now.Add(-time.Minute), "input_tokens": 50000,
-					"cache_creation_tokens": 0, "cache_read_tokens": 40000, "http_status": 502}},
-				"page": 1, "page_size": 100, "pages": 1}})
-		}), false, 0},
+		{"separate signals", []map[string]any{{"http_status": 502, "is_error": true}, {"status_code": 503, "is_error": false}},
+			UsageErrorMetrics{Samples: 2, HTTPStatusSamples: 2, ErrorFlagSamples: 2, HTTP502: num(1), HTTP5xx: num(2), MarkedErrors: num(1)}},
+		{"known zero", []map[string]any{{"http_status": 200, "is_error": false}},
+			UsageErrorMetrics{Samples: 1, HTTPStatusSamples: 1, ErrorFlagSamples: 1, HTTP502: num(0), HTTP5xx: num(0), MarkedErrors: num(0)}},
+		{"status only", []map[string]any{{"http_status": 502}},
+			UsageErrorMetrics{Samples: 1, HTTPStatusSamples: 1, HTTP502: num(1), HTTP5xx: num(1)}},
+		{"flag only", []map[string]any{{"is_error": true}},
+			UsageErrorMetrics{Samples: 1, ErrorFlagSamples: 1, MarkedErrors: num(1)}},
+		{"missing and invalid fields", []map[string]any{{"http_status": 502, "is_error": true}, {"status_code": 999}},
+			UsageErrorMetrics{Samples: 2, HTTPStatusSamples: 1, ErrorFlagSamples: 1}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(test.handler)
+			for i, row := range test.rows {
+				row["id"], row["account_id"], row["created_at"] = i+1, 7, now.Add(-time.Duration(i+1)*time.Second)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				reply(w, map[string]any{"items": test.rows, "page": 1, "page_size": 100, "pages": 1})
+			}))
 			defer server.Close()
 			client := New(server.URL, "test-key", time.Second)
 			defer client.Close()
 			window, err := client.RecentUsageSince(context.Background(), 7, time.Time{}, now, 40000)
-			if err != nil || window.ErrorMetricsAvailable != test.available || window.ErrorRequests != test.errorCount {
-				t.Fatalf("unexpected HTTP error metrics: available=%t count=%d err=%v", window.ErrorMetricsAvailable, window.ErrorRequests, err)
+			if err != nil || !reflect.DeepEqual(window.UsageErrors, &test.want) {
+				t.Fatalf("unexpected HTTP error metrics: got %+v, want %+v, err=%v", window.UsageErrors, test.want, err)
 			}
 		})
+	}
+}
+
+func TestRecentUsageSavedBoundaryReducesPagesWithoutLosingWindows(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	since := now.Add(-time.Hour)
+	items := make([]Usage, 300)
+	status := 200
+	for i := range items {
+		id := int64(len(items) - i)
+		input := int64(50000)
+		if id%10 == 0 {
+			input = 200
+		}
+		items[i] = Usage{ID: id, AccountID: 7, Model: "m", RequestType: "stream", CreatedAt: now.Add(-time.Duration(i) * time.Second),
+			InputTokens: &input, CacheCreationTokens: tokenValue(0), CacheReadTokens: tokenValue(0), HTTPStatus: &status}
+	}
+	// A burst has crossed page 1, and still has an unfinished window.
+	anchor := sampleKey(items[115])
+	failPage := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		if page == failPage {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		reply(w, map[string]any{"items": items[(page-1)*100 : page*100], "page": page, "page_size": 100, "pages": 3})
+	}))
+	defer server.Close()
+	client := New(server.URL, "test-key", time.Second)
+	defer client.Close()
+	fast, fastErr := client.RecentUsageSince(ctx, 7, since, now, 40000, anchor)
+	full, fullErr := client.RecentUsageSince(ctx, 7, since, now, 40000)
+	fast.SealQuality(since, anchor)
+	full.SealQuality(since, anchor)
+	if fastErr != nil || fullErr != nil || fast.PagesRead != 2 || full.PagesRead != 3 ||
+		len(fast.QualityWindows) != 5 || fast.QualityCurrent == nil || fast.QualityCurrent.Requests != 3 ||
+		!reflect.DeepEqual(fast.QualityWindows, full.QualityWindows) ||
+		!reflect.DeepEqual(fast.QualityCurrent, full.QualityCurrent) || !reflect.DeepEqual(fast.UsageErrors, full.UsageErrors) {
+		t.Fatalf("cursor changed the scan result: pages=%d/%d windows=%d current=%+v errs=%v/%v",
+			fast.PagesRead, full.PagesRead, len(fast.QualityWindows), fast.QualityCurrent, fastErr, fullErr)
+	}
+	fast.SealQuality(since, "")
+	if fast.QualityCurrent.WindowKnown || len(fast.QualityWindows) != 0 {
+		t.Fatal("truncated scan accepted an unproven older boundary")
+	}
+	failPage = 2
+	failed, err := client.RecentUsageSince(ctx, 7, since, now, 40000, anchor)
+	failed.SealQuality(since, anchor)
+	if err == nil || failed.UsageErrors != nil || failed.QualityCurrent != nil || len(failed.QualityWindows) != 0 {
+		t.Fatalf("failed page exposed incomplete data: err=%v", err)
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -21,7 +23,7 @@ type Store interface {
 
 type API interface {
 	Account(context.Context, int64) (adminapi.Account, error)
-	RecentUsageSince(context.Context, int64, time.Time, time.Time, int64) (adminapi.Window, error)
+	RecentUsageSince(context.Context, int64, time.Time, time.Time, int64, ...string) (adminapi.Window, error)
 	Rates(context.Context) (map[int64]*adminapi.RateSnapshot, error)
 	ClearError(context.Context, int64) error
 	SetSchedulable(context.Context, int64, bool) error
@@ -39,6 +41,7 @@ type AccountStatus struct {
 	Fallback                 bool                    `json:"fallback"`
 	FallbackState            string                  `json:"fallback_state,omitempty"`
 	FallbackAttempt          int                     `json:"fallback_attempt"`
+	FallbackLimit            int                     `json:"fallback_limit"`
 	RateMode                 string                  `json:"rate_mode"`
 	FixedRate                *float64                `json:"fixed_rate"`
 	Status                   string                  `json:"status"`
@@ -104,15 +107,15 @@ type AccountStatus struct {
 	RecoveryTrial            bool                    `json:"recovery_trial"`
 	RecoveryStartedAt        *time.Time              `json:"recovery_started_at,omitempty"`
 	RecoveryDeadline         *time.Time              `json:"recovery_deadline,omitempty"`
-	ErrorMetricsAvailable    bool                    `json:"error_metrics_available"`
-	ErrorRequests            *int                    `json:"error_requests,omitempty"`
-	ErrorMetricsSource       string                  `json:"error_metrics_source,omitempty"`
+	SampleState              string                  `json:"sample_state,omitempty"`
 	ReadOK                   bool                    `json:"read_ok"`
 	Availability             string                  `json:"availability_reason,omitempty"`
 	Reason                   string                  `json:"reason"`
 	Error                    string                  `json:"error"`
 	UpdatedAt                time.Time               `json:"updated_at"`
-	quality                  *adminapi.QualityWindow
+
+	UsageErrors *adminapi.UsageErrorMetrics `json:"usage_errors,omitempty"`
+	quality     *adminapi.QualityWindow
 }
 
 type QualitySampleSnapshot struct {
@@ -203,6 +206,7 @@ func (row *AccountStatus) clearUsage() {
 	row.quality, row.QualitySampling = nil, nil
 	row.InstantEvictionTrigger = ""
 	row.QualityScanLimitReached = false
+	row.UsageErrors, row.SampleState = nil, ""
 }
 
 type Event struct {
@@ -236,6 +240,19 @@ type Status struct {
 	Accounts          []AccountStatus    `json:"accounts"`
 	Events            []Event            `json:"events"`
 	ConfigAudit       []ConfigAuditEntry `json:"config_audit"`
+	Collection        *CollectionStatus  `json:"collection,omitempty"`
+	PreviewActions    []PreviewAction    `json:"preview_actions,omitempty"`
+	FeishuDelivery    *FeishuDelivery    `json:"feishu_delivery,omitempty"`
+	SnapshotError     string             `json:"snapshot_error,omitempty"`
+}
+
+type CollectionStatus struct {
+	DurationMs        int64 `json:"duration_ms"`
+	UsagePages        int   `json:"usage_pages"`
+	SlowestAccountID  int64 `json:"slowest_account_id,omitempty"`
+	SlowestDurationMs int64 `json:"slowest_duration_ms"`
+	TimeoutAccounts   int   `json:"timeout_accounts"`
+	SkippedAccounts   int   `json:"skipped_accounts"`
 }
 
 type MonitoringMetrics struct {
@@ -260,6 +277,9 @@ type MonitoringMetricsPoint struct {
 	TemporaryFailures int       `json:"temporary_failures"`
 	AbnormalAccounts  int       `json:"abnormal_accounts"`
 	CallableAccounts  int       `json:"callable_accounts"`
+	ManagedAccounts   int       `json:"managed_accounts"`
+	CallableRatio     float64   `json:"callable_ratio"`
+	AbnormalRatio     float64   `json:"abnormal_ratio"`
 }
 
 type SwitchDecision struct {
@@ -364,24 +384,10 @@ type Engine struct {
 	newAPI             func(config.Config) API
 	clock              func() time.Time
 	clearEvents        bool
-	switches           switchTracker // Accessed only while cycleMu is held.
-	metricTrack        metricTracker // Accessed only while cycleMu is held.
+	switches           switchTracker   // Accessed only while cycleMu is held.
+	preview            *previewSession // Accessed only while cycleMu is held.
+	feishu             feishuNotifier
 	pendingConfigAudit *ConfigAuditEntry
-}
-
-type metricTracker struct {
-	points []MonitoringMetricsPoint
-}
-
-func (m *metricTracker) observe(metrics MonitoringMetrics, now time.Time) []MonitoringMetricsPoint {
-	point := MonitoringMetricsPoint{Time: now.UTC(), SwitchCount: metrics.SwitchCount,
-		RecoveryFailures: metrics.RecoveryFailures, TemporaryFailures: metrics.TemporaryFailures,
-		AbnormalAccounts: metrics.AbnormalAccounts, CallableAccounts: metrics.CallableAccounts}
-	m.points = append(m.points, point)
-	if len(m.points) > 30 {
-		m.points = m.points[len(m.points)-30:]
-	}
-	return append([]MonitoringMetricsPoint{}, m.points...)
 }
 
 func New(version, hostname string) *Engine {
@@ -397,6 +403,9 @@ func New(version, hostname string) *Engine {
 }
 
 func (e *Engine) Apply(c config.Config) error {
+	if c.PreviewMode && c.AutomationEnabled {
+		return errors.New("请先停止自动管理")
+	}
 	e.mu.Lock()
 	if bytes.Equal(c.JSON(), e.cfg.JSON()) {
 		e.mu.Unlock()
@@ -413,6 +422,16 @@ func (e *Engine) Apply(c config.Config) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	wasAutomationEnabled := e.cfg.AutomationEnabled
+	if c.PreviewMode && !e.cfg.PreviewMode {
+		if wasAutomationEnabled {
+			return errors.New("请先停止自动管理并等待宿主设置恢复")
+		}
+		if c.ExecutorHostname == e.status.Hostname {
+			if _, err := previewLedger(context.Background(), e.store, c); err != nil {
+				return err
+			}
+		}
+	}
 	if c.AdminURL != e.cfg.AdminURL || c.ExecutorHostname != e.cfg.ExecutorHostname {
 		if e.store != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -478,9 +497,10 @@ func (e *Engine) Apply(c config.Config) error {
 		}
 		e.status.SamplingSince = &ledger.SamplingSince
 	}
-	if wasAutomationEnabled != c.AutomationEnabled {
+	if wasAutomationEnabled != c.AutomationEnabled || e.cfg.PreviewMode != c.PreviewMode {
 		e.status.SamplingActive = false
 		e.status.Polling, e.status.NextPoll = false, nil
+		e.status.PreviewActions = nil
 		for i := range e.status.Accounts {
 			row := &e.status.Accounts[i]
 			row.clearUsage()
@@ -489,6 +509,13 @@ func (e *Engine) Apply(c config.Config) error {
 		}
 	}
 	e.pendingConfigAudit = configAuditChanges(e.cfg, c, e.status.Hostname, e.clock().UTC())
+	if !c.PreviewMode {
+		e.preview = nil
+	} else if !e.cfg.PreviewMode || c.AdminURL != e.cfg.AdminURL || c.ExecutorHostname != e.cfg.ExecutorHostname {
+		e.preview = &previewSession{since: e.clock().UTC(), store: make(previewStore),
+			actual: map[int64]adminapi.Account{}, projected: map[int64]adminapi.Account{}}
+	}
+	e.feishu.configure(notificationSettings(c))
 	e.cfg, e.seq = c, e.seq+1
 	select {
 	case e.wake <- struct{}{}:
@@ -502,7 +529,7 @@ func (e *Engine) Apply(c config.Config) error {
 func (e *Engine) RequestPoll() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.cfg.AutomationEnabled {
+	if !e.cfg.AutomationEnabled && !e.cfg.PreviewMode {
 		return errors.New("请先启用监控功能")
 	}
 	if e.cfg.ExecutorHostname != e.status.Hostname {
@@ -547,6 +574,7 @@ func (e *Engine) Snapshot() Status {
 	s.Events = append([]Event{}, e.status.Events...)
 	s.SwitchTimeline = append([]SwitchDecision{}, e.status.SwitchTimeline...)
 	s.ConfigAudit = append([]ConfigAuditEntry{}, e.status.ConfigAudit...)
+	s.FeishuDelivery = e.feishu.status()
 	return s
 }
 
@@ -577,12 +605,18 @@ func (e *Engine) Run(ctx context.Context) {
 func (e *Engine) Cycle(parent context.Context, now time.Time) {
 	e.cycleMu.Lock()
 	defer e.cycleMu.Unlock()
+	started := time.Now()
+	collection := CollectionStatus{}
 	e.switches.startCycle(e.clock().UTC())
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	e.mu.Lock()
 	c, seq, store := e.cfg, e.seq, e.store
+	previewMode := c.PreviewMode
+	executor := c.ExecutorHostname != "" && c.ExecutorHostname == e.status.Hostname
+	var simulation *previewAPI
 	e.cycleCancel = cancel
+	previous := e.status
 	s := Status{Version: e.status.Version, Hostname: e.status.Hostname, Mode: "monitoring", OverallState: "unknown",
 		StorageReady: store != nil, LastPoll: &now, Polling: true, Accounts: []AccountStatus{}, Events: []Event{},
 		SwitchTimeline: []SwitchDecision{}, ConfigAudit: []ConfigAuditEntry{}}
@@ -604,7 +638,13 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		if ledger != nil {
 			s.Events = append([]Event{}, ledger.Events...)
 			s.ConfigAudit = append([]ConfigAuditEntry{}, ledger.ConfigAudit...)
-			e.pendingCount = len(ledger.Records)
+			if !previewMode {
+				e.pendingCount = len(ledger.Records)
+			}
+		}
+		if s.SamplingActive {
+			collection.DurationMs = time.Since(started).Milliseconds()
+			s.Collection = &collection
 		}
 		next := e.clock().UTC().Add(time.Duration(c.PollSeconds) * time.Second)
 		s.Polling, s.NextPoll = false, &next
@@ -624,9 +664,23 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		finish(nil)
 		return
 	}
+	hostStore := store
 	api := e.newAPI(c)
 	defer api.Close()
 	ledger := &Ledger{Records: map[string]*ActionRecord{}, Events: []Event{}}
+	var realLedger *Ledger
+	if previewMode && executor {
+		var err error
+		realLedger, err = previewLedger(ctx, store, c)
+		if err != nil {
+			s.Mode, s.OverallState, s.Error = "error", "error", err.Error()
+			finish(nil)
+			return
+		}
+		simulation = &previewAPI{API: api, session: e.preview, accounts: map[int64]adminapi.Account{}, original: map[int64]adminapi.Account{}}
+		api, store, c.AutomationEnabled = simulation, e.preview.store, true
+		ledger.SamplingSince = e.preview.since
+	}
 	ledgerOK := store != nil
 	if store != nil {
 		raw, err := store.Get(ctx, "actions")
@@ -645,7 +699,11 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			ledger.FallbackAttempted = map[string][]int64{}
 		}
 	}
-	if ledgerOK {
+	if simulation != nil {
+		maps.Copy(ledger.Records, realLedger.Records)
+		s.Events, s.ConfigAudit = realLedger.Events, realLedger.ConfigAudit
+	}
+	if ledgerOK && !previewMode {
 		entry := e.pendingConfigAudit
 		e.pendingConfigAudit = nil
 		if entry != nil {
@@ -658,7 +716,6 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			}
 		}
 	}
-	executor := c.ExecutorHostname != "" && c.ExecutorHostname == s.Hostname
 	if ledgerOK && executor && c.AutomationEnabled && ledger.SamplingSince.IsZero() {
 		ledger.SamplingSince = now.UTC()
 		if err := save(ctx, store, ledger); err != nil {
@@ -669,7 +726,7 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		s.SamplingSince = &ledger.SamplingSince
 	}
 	e.mu.Lock()
-	if e.clearEvents && ledgerOK {
+	if e.clearEvents && ledgerOK && !previewMode {
 		ledger.Events = []Event{}
 		if err := save(ctx, store, ledger); err != nil {
 			s.Error = joinError(s.Error, err.Error())
@@ -678,7 +735,7 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		}
 	}
 	e.mu.Unlock()
-	if c.AutomationEnabled {
+	if c.AutomationEnabled || previewMode {
 		switch {
 		case !executor:
 			s.Mode = "standby"
@@ -688,6 +745,9 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			s.OverallState, s.OverallReason = "error", "管理记录存储不可用"
 		default:
 			s.Mode = "automatic"
+			if previewMode {
+				s.Mode = "preview"
+			}
 			s.SamplingActive = true
 		}
 	} else {
@@ -695,8 +755,10 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 	}
 	var rates map[int64]*adminapi.RateSnapshot
 	var rateErr error
+	readCtx, stopReading := context.WithTimeout(ctx, time.Duration(c.CycleCollectionSeconds)*time.Second)
+	defer stopReading()
 	if c.UpstreamRatesEnabled {
-		rates, rateErr = api.Rates(ctx)
+		rates, rateErr = api.Rates(readCtx)
 	}
 	selected := map[int64]bool{}
 	ids := append([]int64{}, c.AccountIDs...)
@@ -710,18 +772,46 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 	}
 	items := []*managedAccount{}
 	unknownPlatforms := map[string]bool{}
+	identityComplete := true
+	accountBudget := time.Duration(c.AccountCollectionSeconds) * time.Second
 	for _, id := range ids {
 		if ctx.Err() != nil {
 			return
 		}
-		a, err := api.Account(ctx, id)
+		skipped := errors.Is(readCtx.Err(), context.DeadlineExceeded)
+		accountStarted := time.Now()
+		accountCtx, stopAccount := context.WithTimeout(readCtx, accountBudget)
+		var a adminapi.Account
+		err := accountCtx.Err()
+		if err == nil {
+			a, err = api.Account(accountCtx, id)
+		}
+		timedOut := errors.Is(accountCtx.Err(), context.DeadlineExceeded)
+		if timedOut {
+			err = context.DeadlineExceeded
+		}
+		stopAccount()
+		accountElapsed := time.Since(accountStarted)
 		setting := accountSetting(c, id)
-		item := &managedAccount{setting: setting, selected: selected[id], snapshot: rates[id], row: AccountStatus{ID: id, Group: setting.Group, Fallback: setting.Fallback, RateMode: setting.RateMode, FixedRate: setting.FixedRate, DesiredSchedulable: setting.DesiredSchedulable,
+		item := &managedAccount{setting: setting, selected: selected[id], snapshot: rates[id], collectionElapsed: accountElapsed, row: AccountStatus{ID: id, Group: setting.Group, Fallback: setting.Fallback, RateMode: setting.RateMode, FixedRate: setting.FixedRate, DesiredSchedulable: setting.DesiredSchedulable,
 			State: "unknown", UpdatedAt: now}}
 		row := &item.row
 		items = append(items, item)
 		if err != nil {
+			if selected[id] {
+				identityComplete = false
+			}
 			row.Error = err.Error()
+			if s.SamplingActive && selected[id] {
+				row.SampleState = "failed"
+				if skipped {
+					row.SampleState, row.Error = "skipped", "整轮采集时间已用完"
+					collection.SkippedAccounts++
+				} else if timedOut || errors.Is(err, context.DeadlineExceeded) {
+					row.SampleState, row.Error = "timeout", "账号信息读取超时"
+					collection.TimeoutAccounts++
+				}
+			}
 			if selected[id] && groupRank(setting.Group) < len(callGroups) {
 				platform := setting.Platform
 				if record := ledger.Records[strconv.FormatInt(id, 10)]; record != nil {
@@ -754,6 +844,9 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		}
 		if rateErr != nil {
 			row.Error = rateErr.Error()
+			if errors.Is(rateErr, context.DeadlineExceeded) && setting.RateMode != "fixed" && groupRank(setting.Group) < len(callGroups) {
+				unknownPlatforms[a.Platform] = true
+			}
 		}
 		rateNow := e.clock().UTC()
 		row.UpstreamRate = item.snapshot.CurrentRate(rateNow)
@@ -798,7 +891,17 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		if !s.SamplingActive || !item.readOK || !item.selected || item.account.Type != "apikey" {
 			continue
 		}
+		accountStarted := time.Now()
 		row := &item.row
+		if readCtx.Err() != nil {
+			row.SampleState, row.Error = "skipped", joinError(row.Error, "整轮采集时间已用完")
+			collection.SkippedAccounts++
+			if groupRank(item.setting.Group) < len(callGroups) {
+				unknownPlatforms[item.account.Platform] = true
+			}
+			continue
+		}
+		accountCtx, stopAccount := context.WithTimeout(readCtx, accountBudget-item.collectionElapsed)
 		since := ledger.SamplingSince
 		record := ledger.Records[strconv.FormatInt(item.account.ID, 10)]
 		rule := config.NormalizeRule(c.GroupRule(item.account.Platform, item.setting.Group))
@@ -813,43 +916,55 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			since = now // A changed policy starts a fresh window; retain session history.
 		}
 		if executor && ledgerOK {
-			item.history = readQualityHistory(ctx, store, c, row, ledger.SamplingSince)
+			item.history = readQualityHistory(accountCtx, store, c, row, ledger.SamplingSince)
 			if record != nil && policyChanged && record.Group != item.setting.Group && item.history != nil {
 				item.history.History = nil
 				item.history.LastSample = ""
 				item.recordResetHistory = true
 			}
 			if record != nil && record.QualityScope == accountQualityScope && !policyChanged && item.history != nil {
-				item.priorQualityWindows, item.priorQualityPending = retryPriorQualityHistory(ctx, api, row, record, rule, item.history)
+				var pages int
+				item.priorQualityWindows, item.priorQualityPending, pages = retryPriorQualityHistory(accountCtx, api, row, record, rule, item.history)
+				collection.UsagePages += pages
 			}
 		}
-		w, readErr := api.RecentUsageSince(ctx, item.account.ID, since, now, rule.MinInputTokens)
+		// Avoid stopping at a dispatch-only cursor: missing diagnostic history
+		// still needs the older pages. A saved history cursor is safe for both.
+		anchor := legacyQualityAnchor(record)
+		if item.history != nil {
+			anchor = latestSample(anchor, item.history.LastSample)
+		}
+		if record != nil && record.QualityHistoryRetry != nil {
+			anchor = latestSample(anchor, record.QualityHistoryRetry.Through)
+		}
+		w, readErr := api.RecentUsageSince(accountCtx, item.account.ID, since, now, rule.MinInputTokens, anchor)
+		timedOut := errors.Is(accountCtx.Err(), context.DeadlineExceeded) || errors.Is(readErr, context.DeadlineExceeded)
+		if timedOut {
+			item.priorQualityWindows = nil
+			w = adminapi.Window{PagesRead: w.PagesRead}
+			readErr = context.DeadlineExceeded
+			if groupRank(item.setting.Group) < len(callGroups) {
+				unknownPlatforms[item.account.Platform] = true
+			}
+		}
+		stopAccount()
+		collection.UsagePages += w.PagesRead
+		elapsed := (item.collectionElapsed + time.Since(accountStarted)).Milliseconds()
+		if collection.SlowestAccountID == 0 || elapsed > collection.SlowestDurationMs {
+			collection.SlowestAccountID, collection.SlowestDurationMs = item.account.ID, elapsed
+		}
 		row.Requests, row.InputTokens, row.CacheCreationTokens, row.CacheReadTokens =
 			w.Requests, w.InputTokens, w.CacheCreationTokens, w.CacheReadTokens
-		row.OutputTokens, row.TotalCost, row.ActualCost = 0, 0, 0
-		if w.QualityCurrent != nil {
-			row.OutputTokens, row.TotalCost, row.ActualCost = w.QualityCurrent.OutputTokens, w.QualityCurrent.TotalCost, w.QualityCurrent.ActualCost
-		}
-		row.TotalTokens = w.InputTokens + row.OutputTokens + w.CacheCreationTokens + w.CacheReadTokens
-		row.AverageDurationMs = nil
-		if w.QualityCurrent != nil && w.QualityCurrent.DurationSamples > 0 {
-			average := float64(w.QualityCurrent.DurationMs) / float64(w.QualityCurrent.DurationSamples)
-			row.AverageDurationMs = &average
-		}
 		if row.AccountRate == nil && w.AccountRate != nil {
 			row.AccountRate = w.AccountRate
 		}
-		row.Complete, row.CacheRatio = w.Complete, w.CacheRatio
+		row.Complete, row.CacheRatio = readErr == nil && w.Complete, w.CacheRatio
 		row.AverageFirstTokenMs, row.FirstTokenSamples = w.AverageFirstTokenMs, w.FirstTokenSamples
 		row.MinInputTokens, row.ExcludedSmallRequests, row.ExcludedUnknownRequests =
 			w.MinInputTokens, w.ExcludedSmallRequests, w.ExcludedUnknownRequests
 		row.FirstTokenLimitReached = w.FirstTokenLimitReached
 		row.SampleKey, row.SampleEndKey, row.FirstTokenSampleKey = w.SampleKey, w.SampleEndKey, w.FirstTokenSampleKey
 		if readErr == nil && item.history != nil {
-			anchor := latestSample(item.history.LastSample, legacyQualityAnchor(record))
-			if record != nil && record.QualityHistoryRetry != nil {
-				anchor = latestSample(anchor, record.QualityHistoryRetry.Through)
-			}
 			w.SealQuality(since, anchor, qualityWindowMaxAge(rule))
 			if w.QualityCurrent != nil && !w.QualityCurrent.WindowKnown && record != nil &&
 				record.QualityScope == accountQualityScope && record.LastQualityWindow != "" {
@@ -866,18 +981,30 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 				}
 			}
 			row.quality, item.qualityWindows = w.QualityCurrent, w.QualityWindows
-			if policyChanged || (record != nil && record.QualityScope != accountQualityScope) {
-				record = nil // Use only metrics from the current policy and window format.
-			}
 		}
 		row.QualityScanLimitReached = w.QualityScanLimitReached
-		row.ErrorMetricsAvailable, row.ErrorMetricsSource = w.ErrorMetricsAvailable, w.ErrorMetricsSource
-		if w.ErrorMetricsAvailable {
-			count := w.ErrorRequests
-			row.ErrorRequests = &count
+		row.UsageErrors = w.UsageErrors
+		if current := row.quality; current != nil && current.WindowKnown {
+			row.OutputTokens, row.TotalCost, row.ActualCost = current.OutputTokens, current.TotalCost, current.ActualCost
+			row.TotalTokens = current.InputTokens + current.OutputTokens + current.CacheCreationTokens + current.CacheReadTokens
+			if current.DurationSamples > 0 {
+				average := float64(current.DurationMs) / float64(current.DurationSamples)
+				row.AverageDurationMs = &average
+			}
 		}
 		if readErr != nil {
+			row.SampleState = "failed"
+			if timedOut {
+				row.SampleState, readErr = "timeout", errors.New("账号用量采集超时")
+				collection.TimeoutAccounts++
+			}
 			row.Error = joinError(row.Error, readErr.Error())
+		} else if row.quality == nil || !row.quality.WindowKnown {
+			row.SampleState = "unconfirmed"
+		} else if row.quality.Requests == 0 {
+			row.SampleState = "no_samples"
+		} else {
+			row.SampleState = "collecting"
 		}
 	}
 	if executor && ledgerOK && ctx.Err() == nil {
@@ -886,19 +1013,29 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			ledgerOK = false // Never advance diagnostic cursors past undurable decisions.
 		}
 	}
-	if c.AutomationEnabled && executor && ledgerOK {
+	if c.AutomationEnabled && executor && ledgerOK && !previewMode {
 		timeline, switchCount := e.switches.observe(ledger.SamplingSince, items, unknownPlatforms, c.WindowMinutes, now)
 		s.SwitchCount, s.SwitchTimeline = switchCount, timeline
 		s.OverallState, s.OverallReason = monitoringSummary(ledger, c, items, s.SwitchCount, now)
 		s.FallbackTriggered, s.FallbackAt = ledger.FallbackTriggered, ledger.FallbackAt
 		s.Metrics = monitoringMetrics(ledger, c, items, s.SwitchCount, now)
-		s.Metrics.History = e.metricTrack.observe(s.Metrics, now)
 	} else if c.AutomationEnabled && executor {
-		s.Mode, s.SamplingActive = "error", false
-		s.OverallState, s.OverallReason = "error", "调度状态未能持久化，当前轮自动管理已暂停"
+		if !ledgerOK {
+			s.Mode, s.SamplingActive = "error", false
+			s.OverallState, s.OverallReason = "error", "调度状态未能持久化，当前轮自动管理已暂停"
+		}
+	}
+	previousRows := map[int64]AccountStatus{}
+	if previous.SamplingSince != nil && previous.SamplingSince.Equal(ledger.SamplingSince) {
+		for _, row := range previous.Accounts {
+			previousRows[row.ID] = row
+		}
 	}
 	for _, item := range items {
 		if s.SamplingActive && executor && ledgerOK && item.readOK && item.selected && item.account.Type == "apikey" {
+			if item.row.SampleState == "" {
+				item.row.SampleState = "no_samples"
+			}
 			rule := config.NormalizeRule(c.GroupRule(item.account.Platform, item.setting.Group))
 			writeQualityHistory(ctx, store, item, rule, now)
 			fillQualityStatus(&item.row, ledger.Records[strconv.FormatInt(item.row.ID, 10)], item.history, rule)
@@ -921,27 +1058,88 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			item.row.QualityExcellentRequests, item.row.QualityGoodRequests, item.row.QualityFairRequests = summary.Excellent, summary.Good, summary.Fair
 			item.row.QualityAbnormalRequests, item.row.QualityUnknownRequests, item.row.QualityQualifiedRequests = summary.Abnormal, summary.Unknown, summary.Qualified
 		}
+		if s.SamplingActive && item.selected && item.row.QualitySampling == nil &&
+			(item.row.SampleState == "skipped" || item.row.SampleState == "failed" || item.row.SampleState == "timeout") {
+			old := previousRows[item.row.ID]
+			if old.Group == item.setting.Group && old.QualitySampling != nil {
+				// Preserve verified windows without starting more KV reads after the budget expires.
+				item.row.QualitySampling = &QualityStatus{History: old.QualitySampling.History}
+			}
+			record := ledger.Records[strconv.FormatInt(item.row.ID, 10)]
+			if record != nil && record.Group == item.setting.Group {
+				fillRecordDetails(&item.row, record)
+			}
+		}
 		if item.setting.Fallback {
 			platform := item.row.Platform
+			if platform == "" {
+				platform = item.setting.Platform
+			}
+			item.row.FallbackLimit = c.FallbackLimit(platform)
 			item.row.FallbackAttempt = ledger.FallbackAttempts[platform]
 			item.row.FallbackState = "待命"
-			if fallbackAttempted(ledger, platform, item.row.ID) {
+			if item.row.FallbackLimit == 0 {
+				item.row.FallbackState = "已停用"
+			}
+			if item.record != nil && item.record.FallbackPending {
+				item.row.FallbackState = "待确认"
+			} else if fallbackAttempted(ledger, platform, item.row.ID) {
 				item.row.FallbackState = "已尝试"
 				if item.record != nil && item.record.RecoveryStartedAt != nil {
 					item.row.FallbackState = "恢复中"
 				} else if item.record != nil && item.record.HoldUntil != nil && now.Before(*item.record.HoldUntil) {
 					item.row.FallbackState = "退避"
-				} else if item.row.FallbackAttempt >= 2 {
+				} else if item.row.FallbackAttempt >= item.row.FallbackLimit {
 					item.row.FallbackState = "已停止"
 				}
 			}
 		}
 		s.Accounts = append(s.Accounts, item.row)
 	}
+	if simulation != nil {
+		maps.Copy(e.preview.actual, simulation.original)
+		maps.Copy(e.preview.projected, simulation.accounts)
+		s.PreviewActions = simulation.actions
+		for _, item := range items {
+			for i := range s.PreviewActions {
+				if s.PreviewActions[i].AccountID == item.row.ID {
+					s.PreviewActions[i].Reason = item.row.Reason
+				}
+			}
+			if item.row.RecoveryStartedAt != nil && item.row.RecoveryStartedAt.Equal(now) {
+				s.PreviewActions = append(s.PreviewActions, PreviewAction{AccountID: item.row.ID,
+					Name: item.row.Name, Platform: item.row.Platform, Action: "recovery", Reason: item.row.Reason})
+			}
+		}
+		for i := range s.Accounts {
+			row := &s.Accounts[i]
+			if a, ok := simulation.original[row.ID]; ok {
+				row.Priority, row.Schedulable, row.Status = a.Priority, a.Schedulable, a.Status
+				a.Schedulable = true
+				row.Availability = a.AvailabilityReason(now)
+			}
+		}
+		if ledgerOK {
+			s.OverallState, s.OverallReason = "preview", "当前为调度预演"
+		}
+	}
+	if executor && ctx.Err() == nil {
+		if ledgerOK {
+			capture := !previewMode && s.SamplingActive && identityComplete && len(unknownPlatforms) == 0
+			s.Metrics.History, s.SnapshotError = loadMonitoringHistory(ctx, hostStore, c, s.Metrics, capture, now)
+		}
+		if !previewMode {
+			e.feishu.observe(parent, c, s, ledger, ledgerOK, now)
+		}
+	}
 	if len(c.AccountIDs) == 0 && len(ledger.Records) == 0 {
 		s.Error = joinError(s.Error, "请在配置中填写需要监控的账号 ID")
 	}
-	finish(ledger)
+	if simulation != nil {
+		finish(realLedger)
+	} else {
+		finish(ledger)
+	}
 }
 
 func validLedger(ledger *Ledger, adminURL, executor string) bool {
@@ -1017,7 +1215,11 @@ func configAuditChanges(previous, current config.Config, executor string, now ti
 		}
 	}
 	add("系统", "采集间隔", strconv.Itoa(previous.PollSeconds), strconv.Itoa(current.PollSeconds))
+	add("系统", "单账号采集上限", strconv.Itoa(previous.AccountCollectionSeconds), strconv.Itoa(current.AccountCollectionSeconds))
+	add("系统", "整轮采集上限", strconv.Itoa(previous.CycleCollectionSeconds), strconv.Itoa(current.CycleCollectionSeconds))
 	add("系统", "自动管理", strconv.FormatBool(previous.AutomationEnabled), strconv.FormatBool(current.AutomationEnabled))
+	add("系统", "调度预演", strconv.FormatBool(previous.PreviewMode), strconv.FormatBool(current.PreviewMode))
+	add("系统", "飞书通知", strconv.FormatBool(previous.FeishuNotifyEnabled), strconv.FormatBool(current.FeishuNotifyEnabled))
 	add("质量等级", "优秀", qualityThresholdText(previous.Rule.QualityGrades.Healthy), qualityThresholdText(current.Rule.QualityGrades.Healthy))
 	add("质量等级", "良好", qualityThresholdText(previous.Rule.QualityGrades.Good), qualityThresholdText(current.Rule.QualityGrades.Good))
 	add("质量等级", "一般", qualityThresholdText(previous.Rule.QualityGrades.Fair), qualityThresholdText(current.Rule.QualityGrades.Fair))
@@ -1026,6 +1228,33 @@ func configAuditChanges(previous, current config.Config, executor string, now ti
 		add("调度组 "+group, "优先级", strconv.Itoa(previous.GroupPriority("", group)), strconv.Itoa(current.GroupPriority("", group)))
 		before, after := config.NormalizeRule(previous.GroupRule("", group)), config.NormalizeRule(current.GroupRule("", group))
 		add("调度组 "+group, "规则", ruleAuditText(before), ruleAuditText(after))
+	}
+	platforms := map[string]bool{}
+	for _, c := range []config.Config{previous, current} {
+		for platform := range c.PlatformQualityGrades {
+			platforms[platform] = true
+		}
+		for platform := range c.PlatformFallbackLimit {
+			platforms[platform] = true
+		}
+		for platform := range c.PlatformGroupRules {
+			platforms[platform] = true
+		}
+		for platform := range c.PlatformGroupPriorities {
+			platforms[platform] = true
+		}
+	}
+	for _, platform := range slices.Sorted(maps.Keys(platforms)) {
+		scope := "平台 " + platform
+		add(scope, "托底次数", strconv.Itoa(previous.FallbackLimit(platform)), strconv.Itoa(current.FallbackLimit(platform)))
+		before, after := previous.GroupRule(platform, "general").QualityGrades, current.GroupRule(platform, "general").QualityGrades
+		add(scope, "优秀", qualityThresholdText(before.Healthy), qualityThresholdText(after.Healthy))
+		add(scope, "良好", qualityThresholdText(before.Good), qualityThresholdText(after.Good))
+		add(scope, "一般", qualityThresholdText(before.Fair), qualityThresholdText(after.Fair))
+		for _, group := range append(append([]string{}, callGroups...), "always_on") {
+			add(scope+" / "+group, "优先级", strconv.Itoa(previous.GroupPriority(platform, group)), strconv.Itoa(current.GroupPriority(platform, group)))
+			add(scope+" / "+group, "规则", ruleAuditText(previous.GroupRule(platform, group)), ruleAuditText(current.GroupRule(platform, group)))
+		}
 	}
 	if len(changes) == 0 {
 		return nil

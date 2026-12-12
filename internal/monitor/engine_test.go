@@ -131,6 +131,7 @@ type fakeAPI struct {
 	usageReads, writes int
 	clearCalls         int
 	writeError         bool
+	scheduleWriteError map[int64]error
 	priorityWriteError map[int64]error
 	ignoreWrite        bool
 	clearError         bool
@@ -153,7 +154,7 @@ func (f *fakeAPI) Account(_ context.Context, id int64) (adminapi.Account, error)
 	}
 	return a, nil
 }
-func (f *fakeAPI) RecentUsageSince(_ context.Context, id int64, since, _ time.Time, minInputTokens int64) (adminapi.Window, error) {
+func (f *fakeAPI) RecentUsageSince(_ context.Context, id int64, since, _ time.Time, minInputTokens int64, _ ...string) (adminapi.Window, error) {
 	f.usageReads++
 	f.lastUsageSince = since
 	if f.usageThresholds == nil {
@@ -192,6 +193,9 @@ func (f *fakeAPI) SetSchedulable(_ context.Context, id int64, value bool) error 
 		f.beforeWrite()
 	}
 	f.writes++
+	if err := f.scheduleWriteError[id]; err != nil {
+		return err
+	}
 	a := f.accounts[id]
 	a.Schedulable = value
 	if !f.ignoreWrite {
@@ -525,7 +529,7 @@ func TestAccountReadFailureBlocksOnlyItsPlatform(t *testing.T) {
 	}
 	e.Cycle(context.Background(), now)
 	if api.accounts[8].Schedulable || !api.accounts[9].Schedulable || api.accounts[10].Schedulable ||
-		snapshotAccount(t, e, 7).State != "unknown" || snapshotAccount(t, e, 8).State != "group_wait" {
+		snapshotAccount(t, e, 7).State != "unknown" || snapshotAccount(t, e, 8).State != "collection_wait" {
 		t.Fatalf("read uncertainty escaped its platform or opened an unsafe same-platform group: %+v", e.Snapshot().Accounts)
 	}
 }
@@ -618,11 +622,11 @@ func TestFallbackCandidateUsesConfiguredGroupAndAccountOrder(t *testing.T) {
 	rate := 1.0
 	makeCandidate := func(id int64, group string, groupPriority, accountPriority int) *managedAccount {
 		return &managedAccount{
-			account:  adminapi.Account{ID: id, Platform: "openai", Type: "apikey", Status: "active", Priority: accountPriority},
+			account:  adminapi.Account{ID: id, Platform: "openai", Type: "apikey", Status: "active", Priority: groupPriority},
 			row:      AccountStatus{ID: id, Platform: "openai", EffectiveRate: &rate},
 			setting:  config.AccountSetting{AccountID: id, Group: group, Fallback: true},
 			selected: true, readOK: true, priority: groupPriority,
-			record: &ActionRecord{AccountID: id, Platform: "openai", Phase: "active", FailureKind: "quality", HoldUntil: &hold},
+			record: &ActionRecord{AccountID: id, Platform: "openai", Phase: "active", FailureKind: "quality", HoldUntil: &hold, OriginalPriority: accountPriority},
 		}
 	}
 	items := []*managedAccount{
@@ -632,17 +636,22 @@ func TestFallbackCandidateUsesConfiguredGroupAndAccountOrder(t *testing.T) {
 		makeCandidate(13, "good", 7, 5),
 	}
 	ledger := &Ledger{FallbackAttempts: map[string]int{}, FallbackAttempted: map[string][]int64{}}
-	got := fallbackCandidate(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{}, ledger, now)
+	got := fallbackCandidates(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{}, ledger, now, config.Defaults())["openai"]
 	if got == nil || got.account.ID != 12 {
 		t.Fatalf("fallback order was not group priority, account priority, then ID: got=%+v", got)
 	}
 	ledger.FallbackAttempts["openai"] = 1
 	ledger.FallbackAttempted["openai"] = []int64{12}
 	items[2].record.LastFailureAt = &now
-	if got = fallbackCandidate(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{}, ledger, now); got != nil {
+	if got = fallbackCandidates(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{}, ledger, now, config.Defaults())["openai"]; got != nil {
 		t.Fatalf("second fallback started in the same cycle as the first failure: %+v", got)
 	}
-	if got = fallbackCandidate(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{}, ledger, now.Add(time.Minute)); got == nil || got.account.ID != 13 {
+	items[2].account.Schedulable = true
+	if got = fallbackCandidates(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{}, ledger, now.Add(time.Minute), config.Defaults())["openai"]; got != nil {
+		t.Fatalf("second fallback started before the first closed: %+v", got)
+	}
+	items[2].account.Schedulable = false
+	if got = fallbackCandidates(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{}, ledger, now.Add(time.Minute), config.Defaults())["openai"]; got == nil || got.account.ID != 13 {
 		t.Fatalf("second fallback was not released after the first entered backoff: got=%+v", got)
 	}
 }
@@ -666,10 +675,92 @@ func TestFallbackPendingOnOnePlatformDoesNotBlockAnother(t *testing.T) {
 		makeCandidate(2, "platform-a", false, false, ""),
 		makeCandidate(3, "platform-b", false, false, ""),
 	}
-	got := fallbackCandidate(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{},
-		&Ledger{FallbackAttempts: map[string]int{}, FallbackAttempted: map[string][]int64{}}, now)
-	if got == nil || got.account.ID != 3 {
+	got := fallbackCandidates(items, map[string]int{}, map[string]*managedAccount{}, map[string]bool{},
+		&Ledger{FallbackAttempts: map[string]int{}, FallbackAttempted: map[string][]int64{}}, now, config.Defaults())
+	if got["platform-a"] != nil || got["platform-b"] == nil || got["platform-b"].account.ID != 3 {
 		t.Fatalf("pending fallback on platform A blocked platform B: got=%+v", got)
+	}
+}
+
+func TestFallbackWriteFailureIsolatesPlatformButKVFailureStopsAllWrites(t *testing.T) {
+	for _, persistenceFailure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("persistence failure=%t", persistenceFailure), func(t *testing.T) {
+			ctx := context.Background()
+			e, c, api, store, now := setup(t,
+				account(7, "openai", "apikey", 6, false), account(8, "openai", "apikey", 9, true),
+				account(9, "anthropic", "apikey", 6, false), account(10, "anthropic", "apikey", 9, true))
+			for i := range c.AccountSettings {
+				c.AccountSettings[i].Group = "reserve"
+				if i%2 == 0 {
+					c.AccountSettings[i].Group, c.AccountSettings[i].Fallback = "excellent", true
+				}
+			}
+			if err := e.Apply(c); err != nil {
+				t.Fatal(err)
+			}
+			e.Cycle(ctx, now)
+			ledger := ledgerOf(t, store)
+			hold := now.Add(time.Hour)
+			for _, id := range []int64{7, 9} {
+				r := ledger.Records[fmt.Sprint(id)]
+				r.FailureKind, r.HoldUntil, r.TargetSchedulable = "quality", &hold, false
+				a := api.accounts[id]
+				a.Schedulable = false
+				api.accounts[id] = a
+			}
+			if err := save(ctx, store, &ledger); err != nil {
+				t.Fatal(err)
+			}
+			e.Cycle(ctx, now.Add(time.Minute))
+			if !api.accounts[8].Schedulable || !api.accounts[10].Schedulable {
+				t.Fatal("expected both reserve groups to be open")
+			}
+			at := now.Add(2 * time.Minute)
+			for _, id := range []int64{8, 10} {
+				a := api.accounts[id]
+				a.RateLimitResetAt = &hold
+				api.accounts[id] = a
+			}
+			if persistenceFailure {
+				e.SetStore(&failFallbackIntentStore{memoryStore: store})
+			} else {
+				api.scheduleWriteError = map[int64]error{7: errors.New("open timed out")}
+			}
+			writes := api.writes
+			e.Cycle(ctx, at)
+			ledger = ledgerOf(t, store)
+			if api.accounts[7].Schedulable || !api.accounts[8].Schedulable {
+				t.Fatal("unconfirmed fallback should leave its platform's reserve switch unchanged")
+			}
+			if persistenceFailure {
+				if api.writes != writes || api.accounts[9].Schedulable || !api.accounts[10].Schedulable || e.Snapshot().Mode != "error" {
+					t.Fatal("failed intent persistence did not stop writes globally")
+				}
+				return
+			}
+			if !ledger.Records["7"].FallbackPending || ledger.Records["7"].PendingField != "schedulable" ||
+				ledger.FallbackAttempts["openai"] != 0 || !strings.Contains(snapshotAccount(t, e, 7).Error, "open timed out") {
+				t.Fatal("failed host write lost its pending intent or diagnostics")
+			}
+			if !api.accounts[9].Schedulable || api.accounts[10].Schedulable ||
+				ledger.FallbackAttempts["anthropic"] != 1 || ledger.Records["9"].RecoveryStartedAt == nil {
+				t.Fatal("other platform did not complete its fallback in the same round")
+			}
+			if row := snapshotAccount(t, e, 9); row.SampleState != "no_samples" || row.UsageErrors != nil {
+				t.Fatal("fallback trial showed samples from before the recovery boundary")
+			}
+			delete(api.scheduleWriteError, 7)
+			c.AccountSettings[0].Fallback = false
+			if err := e.Apply(c); err != nil {
+				t.Fatal(err)
+			}
+			e.Cycle(ctx, at.Add(time.Minute))
+			ledger = ledgerOf(t, store)
+			if api.accounts[7].Schedulable || !api.accounts[8].Schedulable ||
+				!ledger.Records["7"].FallbackPending || ledger.FallbackAttempts["openai"] != 0 {
+				t.Fatal("revoked fallback intent was replayed or discarded instead of waiting for reconciliation")
+			}
+		})
 	}
 }
 

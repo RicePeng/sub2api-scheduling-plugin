@@ -12,16 +12,22 @@ window.mock = {
     last_poll: '', next_poll: '', error: '', accounts: [], events: [] },
 };
 // Completed windows are supplied by the runtime, not reconstructed from polls.
-window.qualityWindow = (window_end, values = {}) => ({
+window.qualityWindow = (window_end, values = {}) => {
+  const grade = values.quality_grade || (values.result === 'unknown' ? 'pending' : values.result) || 'healthy';
+  return {
   window_start: new Date(Date.parse(window_end) - 90000).toISOString(),
   window_end,
   recorded_at: new Date(Date.parse(window_end) + 5000).toISOString(),
   requests: 20, min_input_tokens: 40000, excluded_small_requests: 0, excluded_unknown_requests: 0,
-  cache_ratio: .91, average_first_token_ms: 960, first_token_samples: 20, result: 'healthy', reason: '',
+  cache_ratio: .91, average_first_token_ms: 960, first_token_samples: 20, result: grade, quality_grade: grade, reason: '',
+  excellent_requests: grade === 'healthy' ? 20 : 0, good_requests: grade === 'good' ? 20 : 0,
+  fair_requests: grade === 'fair' ? 20 : 0, abnormal_requests: grade === 'abnormal' ? 20 : 0,
+  unknown_requests: grade === 'pending' ? 20 - (values.first_token_samples ?? 20) : 0,
   input_tokens: 400000, output_tokens: 120000, cache_creation_tokens: 10000, cache_read_tokens: 300000,
   total_cost: .42, actual_cost: .37, duration_ms: 32000, duration_samples: 20,
   ...values,
-});
+  };
+};
 const frame = document.getElementById('plugin');
 window.respond = (request, payload) => frame.contentWindow.postMessage({ source: 'sub2api-plugin-host',
   bridge_token: 'ui-test-token', request_id: request.request_id, type: `${request.type}.result`, ok: true, ...payload }, '*');
@@ -34,7 +40,7 @@ window.addEventListener('message', (event) => {
   if (message.type === 'config.load') window.respond(message, { config: window.mock.config });
   if (message.type === 'config.save') { window.mock.config = message.config; window.respond(message, { config: message.config }); }
   if (message.type === 'config.test') {
-    if (window.mock.config.automation_enabled) {
+    if (window.mock.config.automation_enabled || window.mock.config.preview_mode) {
       window.mock.snapshot.polling = true;
       window.mock.snapshot.next_poll = null;
     }

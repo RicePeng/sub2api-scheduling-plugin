@@ -31,6 +31,7 @@ type managedAccount struct {
 	priorQualityWindows                   []adminapi.QualityWindow
 	priorQualityPending                   bool
 	recordResetHistory                    bool
+	collectionElapsed                     time.Duration
 }
 
 func groupRank(group string) int {
@@ -154,7 +155,7 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 		if a.Status == "error" {
 			if c.AutomationEnabled && r.FallbackPending && r.PendingField == "" {
 				r.FallbackPending = false
-				triggerFallback(ledger, item, now)
+				triggerFallback(ledger, item, c.FallbackLimit(a.Platform), now)
 			}
 			markAccountFault(item, a, now)
 			continue
@@ -172,9 +173,8 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 		}
 		if c.AutomationEnabled && r.FallbackPending && r.PendingField == "" && a.Schedulable && a.Active(now) {
 			r.FallbackPending = false
-			triggerFallback(ledger, item, now)
+			triggerFallback(ledger, item, c.FallbackLimit(a.Platform), now)
 			startTrial(item, ledger.SamplingSince, now, rule)
-			logEvent(ledger, a.ID, a.Name, "fallback", ledger.FallbackReason, now)
 		}
 		// Temporary host flags still gate requests at the host. A failed clear
 		// must not turn off the always-on scheduling switch as well.
@@ -229,6 +229,14 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 			continue
 		}
 		// Price is a scheduling policy, not evidence of a broken account.
+		if unknownPlatforms[a.Platform] || unknownPlatforms["*"] {
+			item.schedulable, item.priority = a.Schedulable, a.Priority
+			row.State, row.Reason = "collection_wait", "本平台采集未完成，保留现有调度"
+			if r.RecoveryStartedAt != nil && a.Schedulable {
+				setRecoveryStatus(item)
+			}
+			continue
+		}
 		if row.EffectiveRate == nil || (rule.MaxRateMultiplier > 0 && *row.EffectiveRate > rule.MaxRateMultiplier) {
 			row.State, row.Reason = "needs_rate", "没有有效倍率，请设置倍率"
 			if row.EffectiveRate != nil {
@@ -299,13 +307,13 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 			selectWinner(winners, a.Platform, groupRank(item.setting.Group))
 		}
 	}
-	var fallback *managedAccount
+	var fallbacks map[string]*managedAccount
 	if c.AutomationEnabled {
-		fallback = fallbackCandidate(items, winners, candidates, unknownPlatforms, ledger, now)
+		fallbacks = fallbackCandidates(items, winners, candidates, unknownPlatforms, ledger, now, c)
 	}
-	if fallback != nil {
+	for platform, fallback := range fallbacks {
 		fallback.candidate, fallback.eligible = true, true
-		candidates[fallback.account.Platform] = fallback
+		candidates[platform] = fallback
 	}
 	exclusive := map[string]*managedAccount{}
 	for _, item := range items {
@@ -329,11 +337,6 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 		if !item.eligible || item.setting.Group == "always_on" {
 			continue
 		}
-		if unknownPlatforms[item.account.Platform] || unknownPlatforms["*"] {
-			item.schedulable = item.account.Schedulable
-			item.row.State, item.row.Reason = "group_wait", "本平台有账号信息读取失败，保留现有调度，暂不开放新的调用组"
-			continue
-		}
 		winner, hasWinner := winners[item.account.Platform]
 		if item.candidate {
 			if candidates[item.account.Platform] != item || (hasWinner && groupRank(item.setting.Group) > winner) {
@@ -345,7 +348,7 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 				item.row.Reason = "原组优先级未高于后备组，请停止监控后调整组优先级再恢复"
 				continue
 			}
-			if item == fallback {
+			if item == fallbacks[item.account.Platform] {
 				item.schedulable = true
 				continue
 			}
@@ -392,6 +395,14 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 		return ordered[i].schedulable && !ordered[j].schedulable
 	})
 	blockedTransitions := map[string]bool{}
+	unconfirmedFallbacks := map[string]bool{}
+	for _, item := range items {
+		if r := item.record; r != nil && r.FallbackPending && fallbacks[r.Platform] == nil {
+			if _, hasWinner := winners[r.Platform]; !hasWinner {
+				blockedTransitions[r.Platform] = true
+			}
+		}
+	}
 	for _, item := range ordered {
 		r := item.record
 		if !item.readOK || item.account.Type != "apikey" || r == nil || r.Phase == "manual_change" {
@@ -400,22 +411,38 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 		if !item.restoring && r.AccountFault && item.account.Status == "error" {
 			continue // A confirmed host error already prevents routing.
 		}
+		platform := item.account.Platform
+		if !item.restoring && item.setting.Group != "always_on" && unconfirmedFallbacks[platform] {
+			if item.schedulable != item.account.Schedulable || item.priority != item.account.Priority {
+				item.row.State, item.row.Reason = "group_wait", "本平台托底写入未确认，保留当前调度"
+				updateRecordStatus(ledger, item, now)
+			}
+			continue
+		}
 		if !item.restoring && !item.schedulable && item.account.Schedulable && blockedTransitions[item.account.Platform] {
 			item.row.State, item.row.Reason = "group_wait", "后备账号开启未确认，暂时保留当前调度"
 			updateRecordStatus(ledger, item, now)
 			continue
 		}
-		if err := e.syncSchedule(ctx, api, store, ledger, item, item == fallback, now); err != nil {
+		isFallback := item == fallbacks[platform]
+		if !isFallback && r.FallbackPending && r.PendingField == "schedulable" && r.PendingSchedulable && item.schedulable && !item.restoring {
+			// Retain the uncertain intent for reconciliation, but do not
+			// resend it as an ordinary open when fallback is no longer allowed.
+			item.row.State, item.row.Reason = "group_wait", "托底写入待宿主确认，当前不再重发"
+			updateRecordStatus(ledger, item, now)
+			continue
+		}
+		if err := e.syncSchedule(ctx, api, store, ledger, item, isFallback, now); err != nil {
 			if errors.Is(err, errManagementPersistence) {
 				return err
 			}
 			item.row.Error = joinError(item.row.Error, err.Error())
 			if item.schedulable && !item.restoring && item.setting.Group != "always_on" {
-				blockedTransitions[item.account.Platform] = true
+				blockedTransitions[platform] = true
 			}
 			updateRecordStatus(ledger, item, now)
-			if item == fallback {
-				return err
+			if isFallback {
+				unconfirmedFallbacks[platform] = true
 			}
 			continue
 		}
@@ -428,11 +455,12 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 			updateRecordStatus(ledger, item, now)
 		}
 		if c.AutomationEnabled && !item.restoring && item.schedulable && item.account.Schedulable &&
+			(item.candidate || item.setting.Group == "always_on") &&
 			item.record.FailureKind != "" && item.record.RecoveryStartedAt == nil &&
-			(item == fallback || item.record.HoldUntil == nil || !now.Before(*item.record.HoldUntil)) {
+			(isFallback || item.record.HoldUntil == nil || !now.Before(*item.record.HoldUntil)) {
 			rowReason := "开始按原组优先级恢复试运行，后备组保持开启"
-			if item == fallback {
-				triggerFallback(ledger, item, now)
+			if isFallback {
+				triggerFallback(ledger, item, c.FallbackLimit(platform), now)
 				rowReason = ledger.FallbackReason
 			} else {
 				item.record.RecoveryAttempts++
@@ -471,8 +499,9 @@ func selectWinner(winners map[string]int, platform string, rank int) {
 
 const frequentSwitchThreshold = 3
 
-func fallbackCandidate(items []*managedAccount, winners map[string]int, recoveryCandidates map[string]*managedAccount,
-	unknownPlatforms map[string]bool, ledger *Ledger, now time.Time) *managedAccount {
+func fallbackCandidates(items []*managedAccount, winners map[string]int, recoveryCandidates map[string]*managedAccount,
+	unknownPlatforms map[string]bool, ledger *Ledger, now time.Time, c config.Config) map[string]*managedAccount {
+	selected := map[string]*managedAccount{}
 	backoffStarted := map[string]bool{}
 	for _, item := range items {
 		if item.record == nil || !fallbackAttempted(ledger, item.account.Platform, item.account.ID) || item.record.LastFailureAt == nil {
@@ -481,12 +510,11 @@ func fallbackCandidate(items []*managedAccount, winners map[string]int, recovery
 		// Do not open the next fallback in the same cycle that the previous
 		// trial failed. The next poll confirms the failed account is closed and
 		// in backoff before another account is allowed to recover.
-		if item.record.LastFailureAt.Equal(now) {
+		if item.record.LastFailureAt.Equal(now) || (item.account.Schedulable && item.account.Active(now)) {
 			backoffStarted[item.account.Platform] = true
 		}
 	}
 	pendingPlatforms := map[string]bool{}
-	var pendingCandidate *managedAccount
 	for _, item := range items {
 		if item.record == nil || !item.record.FallbackPending {
 			continue
@@ -496,17 +524,15 @@ func fallbackCandidate(items []*managedAccount, winners map[string]int, recovery
 			continue
 		}
 		pendingPlatforms[platform] = true
+		if _, hasWinner := winners[platform]; hasWinner || !item.setting.Fallback || ledger.FallbackAttempts[platform] >= c.FallbackLimit(platform) {
+			continue
+		}
 		if !selectedCallAccount(item) || unknownPlatforms[platform] || unknownPlatforms["*"] ||
 			item.record.AccountFault || item.row.Error != "" || !item.account.Active(now) ||
 			(item.record.Policy.MaxRateMultiplier > 0 && (item.row.EffectiveRate == nil || *item.row.EffectiveRate > item.record.Policy.MaxRateMultiplier)) {
 			continue
 		}
-		if pendingCandidate == nil {
-			pendingCandidate = item
-		}
-	}
-	if pendingCandidate != nil {
-		return pendingCandidate
+		selected[platform] = item
 	}
 	candidates := []*managedAccount{}
 	for _, item := range items {
@@ -520,8 +546,8 @@ func fallbackCandidate(items []*managedAccount, winners map[string]int, recovery
 		if trial := recoveryCandidates[platform]; trial != nil && trial.record != nil && trial.record.RecoveryStartedAt != nil {
 			continue // The platform already has a host-confirmed recovery trial in flight.
 		}
-		if !item.readOK || !item.selected || item.account.Type != "apikey" || item.restoring || item.record == nil ||
-			!item.setting.Fallback || fallbackAttempted(ledger, platform, item.account.ID) || ledger.FallbackAttempts[platform] >= 2 ||
+		if !selectedCallAccount(item) || item.record == nil ||
+			!item.setting.Fallback || fallbackAttempted(ledger, platform, item.account.ID) || ledger.FallbackAttempts[platform] >= c.FallbackLimit(platform) ||
 			item.record.AccountFault || item.record.Phase == "manual_change" ||
 			(item.setting.DesiredSchedulable != nil && !*item.setting.DesiredSchedulable) || !item.account.Active(now) ||
 			item.account.Schedulable || item.record.RecoveryStartedAt != nil || item.row.Error != "" || item.row.EffectiveRate == nil ||
@@ -538,15 +564,17 @@ func fallbackCandidate(items []*managedAccount, winners map[string]int, recovery
 		if left.priority != right.priority {
 			return left.priority < right.priority
 		}
-		if left.account.Priority != right.account.Priority {
-			return left.account.Priority < right.account.Priority
+		if left.record.OriginalPriority != right.record.OriginalPriority {
+			return left.record.OriginalPriority < right.record.OriginalPriority
 		}
 		return left.account.ID < right.account.ID
 	})
-	if len(candidates) == 0 {
-		return nil
+	for _, item := range candidates {
+		if selected[item.account.Platform] == nil {
+			selected[item.account.Platform] = item
+		}
 	}
-	return candidates[0]
+	return selected
 }
 
 func selectedCallAccount(item *managedAccount) bool {
@@ -556,7 +584,7 @@ func selectedCallAccount(item *managedAccount) bool {
 		(item.record == nil || item.record.Phase != "manual_change")
 }
 
-func triggerFallback(ledger *Ledger, item *managedAccount, now time.Time) {
+func triggerFallback(ledger *Ledger, item *managedAccount, limit int, now time.Time) {
 	if ledger.FallbackAttempts == nil {
 		ledger.FallbackAttempts = map[string]int{}
 	}
@@ -568,7 +596,7 @@ func triggerFallback(ledger *Ledger, item *managedAccount, now time.Time) {
 	ledger.FallbackAttempted[platform] = append(ledger.FallbackAttempted[platform], item.account.ID)
 	ledger.FallbackTriggered = true
 	ledger.FallbackAt = &now
-	ledger.FallbackReason = fmt.Sprintf("平台 %s 托底第 %d/2 个账号开始试运行；按组优先级、组内优先级和账号 ID 顺序串行尝试", platform, ledger.FallbackAttempts[platform])
+	ledger.FallbackReason = fmt.Sprintf("平台 %s 托底第 %d/%d 个账号开始试运行；按组和账号优先级串行尝试", platform, ledger.FallbackAttempts[platform], max(limit, ledger.FallbackAttempts[platform]))
 	item.record.RecoveryAttempts++
 	item.record.LastRecoveryAttempt = now
 	logEvent(ledger, item.row.ID, item.row.Name, "fallback", ledger.FallbackReason, now)
@@ -679,10 +707,10 @@ func monitoringMetrics(ledger *Ledger, c config.Config, items []*managedAccount,
 			continue
 		}
 		metrics.ManagedAccounts++
-		if item.row.State == "account_error" || item.row.State == "manual_change" || item.row.State == "paused" || item.row.State == "unavailable" {
+		if item.row.State == "account_error" || item.row.State == "paused" || item.row.State == "temporary_retry" || item.row.State == "unavailable" {
 			metrics.AbnormalAccounts++
 		}
-		if item.account.Active(now) && item.row.Schedulable {
+		if item.readOK && item.account.Type == "apikey" && item.setting.Group != "temporary" && item.account.Active(now) && item.row.Schedulable {
 			metrics.CallableAccounts++
 		}
 		if item.record != nil {
@@ -849,7 +877,6 @@ func fillRecordDetails(row *AccountStatus, r *ActionRecord) {
 	}
 	row.DegradationLevel, row.RecoveryTrial = r.DegradationLevel, r.RecoveryTrial
 	row.RecoveryStartedAt, row.RecoveryDeadline = r.RecoveryStartedAt, r.RecoveryDeadline
-	row.ErrorMetricsAvailable, row.ErrorRequests, row.ErrorMetricsSource = false, nil, "宿主暂不提供"
 }
 func clearHealthDetails(row *AccountStatus) {
 	row.StatusSince, row.LastFailureAt, row.LastRecoveryAttemptAt, row.NextRetryAt, row.RecoveryAt = nil, nil, nil, nil, nil

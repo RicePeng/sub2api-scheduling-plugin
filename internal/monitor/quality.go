@@ -148,14 +148,14 @@ func rememberPriorQualityHistory(r *ActionRecord, item *managedAccount, since ti
 	r.QualityHistoryRetry = &qualityHistoryRetry{Since: since, Through: through}
 }
 
-func retryPriorQualityHistory(ctx context.Context, api API, row *AccountStatus, record *ActionRecord, rule config.Rule, history *accountQualityHistory) ([]adminapi.QualityWindow, bool) {
+func retryPriorQualityHistory(ctx context.Context, api API, row *AccountStatus, record *ActionRecord, rule config.Rule, history *accountQualityHistory) ([]adminapi.QualityWindow, bool, int) {
 	retry := record.QualityHistoryRetry
 	if retry == nil || (history.LastSample != "" && !sampleAfter(retry.Through, history.LastSample)) {
-		return nil, false
+		return nil, false, 0
 	}
 	until, _, ok := adminapi.ParseSampleKey(retry.Through)
 	if !ok {
-		return nil, false
+		return nil, false, 0
 	}
 	w, err := api.RecentUsageSince(ctx, row.ID, retry.Since, until, rule.MinInputTokens)
 	w.SealQuality(retry.Since, latestSample(history.LastSample, record.QualityLegacyAnchor), qualityWindowMaxAge(rule))
@@ -168,9 +168,9 @@ func retryPriorQualityHistory(ctx context.Context, api API, row *AccountStatus, 
 	})
 	if err != nil || len(windows) == 0 || windows[len(windows)-1].LastSample != retry.Through {
 		row.Error = joinError(row.Error, "无法补齐恢复试运行前的质量窗口历史")
-		return nil, true
+		return nil, true, w.PagesRead
 	}
-	return windows, false
+	return windows, false, w.PagesRead
 }
 
 // Keep bounded diagnostic histories separate from authoritative scheduling
@@ -256,9 +256,9 @@ func qualityGrade(grades config.QualityGrades, window adminapi.QualityWindow) qu
 	}
 	switch {
 	case summary.Excellent >= qualityGradeMinimumRequests:
-		summary.Key = "healthy"
+		summary.Key, summary.Qualified = "healthy", summary.Excellent
 	case summary.Excellent+summary.Good >= qualityGradeMinimumRequests:
-		summary.Key = "good"
+		summary.Key, summary.Qualified = "good", summary.Excellent+summary.Good
 	case summary.Qualified >= qualityGradeMinimumRequests:
 		summary.Key = "fair"
 	default:
@@ -403,7 +403,9 @@ func instantEvictionWithSamples(window *adminapi.QualityWindow, rule config.Rule
 		return false, "", nil
 	}
 	message := fmt.Sprintf("实时切除：%d 次滚动窗口内命中 %d 次", rule.InstantEvictionSamples, rule.InstantEvictionHits)
-	if strings.Contains(matchReason, "cache") {
+	if matchReason == "mixed" {
+		message += fmt.Sprintf("（单次缓存 < %.1f%% 或首字 > %g 秒）", rule.InstantEvictionCacheRatio*100, float64(rule.InstantEvictionTTFTMs)/1000)
+	} else if strings.Contains(matchReason, "cache") {
 		message += fmt.Sprintf("（单次缓存 < %.1f%%）", rule.InstantEvictionCacheRatio*100)
 	} else {
 		message += fmt.Sprintf("（单次首字 > %d ms）", rule.InstantEvictionTTFTMs)
