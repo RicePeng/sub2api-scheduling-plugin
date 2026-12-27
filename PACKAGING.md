@@ -42,9 +42,9 @@ go run ./cmd/packager keygen \
 & $go run ./cmd/packager build `
   -private-key (Join-Path $keys "publisher.pem") `
   -key-id local-cache-rate-manager-v1 `
-  -version 0.1.7-dev -host-version 0.2.23 `
+  -version 0.1.7 -host-version 0.2.33 `
   -targets linux/amd64,linux/arm64,windows/amd64 `
-  -out dist/sub2api-scheduling-plugin-0.1.7-dev.s2plugin `
+  -out dist/sub2api-scheduling-plugin-0.1.7.s2plugin `
   -go $go
 ```
 
@@ -54,7 +54,7 @@ Dubias 的两个参考文件位于 `internal/fingerprint/data/`，随每个运�
 
 产物包括：
 
-- `dist/sub2api-scheduling-plugin-0.1.7-dev.s2plugin`：ZIP 根目录只有清单和签名，另含 `runtimes/` 与 `ui/` 的已声明文件；不会复制私钥或源码。
+- `dist/sub2api-scheduling-plugin-0.1.7.s2plugin` 的 ZIP 根目录只有清单和签名，另含 `runtimes/` 与 `ui/` 的已声明文件。包内不含私钥或源码。
 - `dist/trusted-publisher.yaml`：只含发行公钥的宿主配置片段，可以交给部署者审核。它在包外，未作为运行时文件打包。
 
 输出文件通过临时文件提交；同名构建产物会被替换，请为需要保留的历史版本选择不同的 `-out`。`manifest.json` 的原始字节由 Ed25519 签名，不应在签名之后修改或重新排版。清单和签名不列入 `manifest.files`，其余每个条目必须有且只有一个哈希声明。
@@ -63,7 +63,7 @@ Dubias 的两个参考文件位于 `internal/fingerprint/data/`，随每个运�
 
 1. 通过可靠渠道核对发行公钥，把 `dist/trusted-publisher.yaml` 中的条目合并到实际宿主配置的 `plugins.trusted_publishers`。保留现有其他条目，不要用整个片段覆盖配置文件。按宿主部署方式重启或重新加载配置。
 2. 使用宿主插件管理功能上传 `.s2plugin`。签名必须显示为受信任；遇到“不受信任的发布者”时核对 `key_id` 和公钥，不要开启 `allow_unsigned` 绕过。
-3. 宿主必须满足 `>=0.2.23 <0.3.0`，协议、传输 API 和 UI Bridge 均为 1，能力为 `openai.oauth.outbound_transport.v1`（`openai` / `oauth`）。推荐版本为 0.2.23。
+3. 宿主必须满足 `>=0.2.23 <0.3.0`，协议、传输 API 和 UI Bridge 均为 1，能力为 `openai.oauth.outbound_transport.v1`（`openai` / `oauth`）。推荐版本为 `0.2.33`。
 4. `tested_sub2api_versions` **有意为空数组**。参考宿主 0.2.23 源码并通过本地进程协议测试，不等于已经在真实部署宿主完成安装和运行验证。宿主会提示未验证版本；人工评估后启用时需要明确接受 `accept_untested: true`（UI 中的接受未验证版本确认）。不要改清单伪称已测试。
 5. 按项目使用说明配置管理 API 和账号，默认仅监控；先在可控环境核对采集和状态，再决定是否开启明确选择账号的自动管理。启用出站传输绑定会影响相应 OAuth 请求，应按宿主管理流程逐步启用。
 

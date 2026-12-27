@@ -8,7 +8,7 @@ import (
 	_ "time/tzdata"
 )
 
-var version = "0.1.7-dev"
+var version = "0.1.7"
 
 func main() {
 	hostname, err := os.Hostname()
