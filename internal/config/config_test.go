@@ -17,7 +17,9 @@ func TestOperationalRulesSurviveNormalization(t *testing.T) {
 			"fair":{"min_cache_ratio":0.8,"max_first_token_ms":20000}
 		}},
 		"feishu_notify_enabled":true,
-		"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/fixture"
+		"feishu_app_id":"cli_fixture",
+		"feishu_app_secret":"fixture-secret",
+		"feishu_receive_id":"oc_group"
 	}`))
 	if err != nil {
 		t.Fatal(err)
@@ -30,8 +32,71 @@ func TestOperationalRulesSurviveNormalization(t *testing.T) {
 	anthropic := c.GroupRule("anthropic", "good")
 	if openAI.InstantEvictionHits != 4 || anthropic.InstantEvictionHits != 4 ||
 		openAI.QualityGrades.Healthy.MinCacheRatio != .92 || anthropic.QualityGrades != DefaultQualityGrades() ||
-		c.FallbackLimit("openai") != 0 || c.FallbackLimit("anthropic") != 2 || !c.FeishuNotifyEnabled {
+		c.FallbackLimit("openai") != 0 || c.FallbackLimit("anthropic") != 2 || !c.FeishuNotifyEnabled ||
+		c.FeishuAppID != "cli_fixture" || c.FeishuAppSecret != "fixture-secret" ||
+		c.FeishuReceiveIDType != "chat_id" || c.FeishuReceiveID != "oc_group" || c.FeishuCooldownSeconds != 300 {
 		t.Fatal("platform overrides or common settings changed during normalization")
+	}
+}
+
+func TestFeishuWebhookMigration(t *testing.T) {
+	const webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/fixture"
+	c, err := Decode([]byte(`{"feishu_notify_enabled":true,"feishu_cooldown_seconds":120,
+		"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/fixture","feishu_secret":"legacy",
+		"admin_url":"https://admin.example.test","admin_api_key":"fixture-key","account_ids":[7],
+		"account_request":{"account_id":7,"token":"t1","prompt":"example"}}`))
+	if err != nil || c.FeishuNotifyEnabled || c.FeishuWebhook != "" || c.FeishuWebhookSecret != webhook || c.FeishuSecret != "legacy" ||
+		c.FeishuAppSecret != "" || c.FeishuCooldownSeconds != 120 || !c.AccountRequest.IsCommand() {
+		t.Fatalf("legacy config did not migrate safely: %v", err)
+	}
+	raw := string(c.JSON())
+	roundTrip, err := Decode([]byte(raw))
+	if err != nil || strings.Contains(raw, `"feishu_webhook"`) || !strings.Contains(raw, `"feishu_webhook_secret"`) ||
+		string(roundTrip.JSON()) != raw {
+		t.Fatalf("legacy webhook was not preserved under a stable masked key: %v", err)
+	}
+	conflict := c
+	conflict.FeishuWebhook = "https://open.feishu.cn/open-apis/bot/v2/hook/other"
+	if _, err := Decode(conflict.JSON()); err == nil || strings.Contains(err.Error(), "https://") {
+		t.Fatal("conflicting webhooks must be rejected without exposing either one")
+	}
+	c.FeishuAppID = "cli_fixture"
+	c, err = Decode(c.JSON())
+	if err != nil || c.FeishuNotifyEnabled || c.FeishuWebhook != "" || c.FeishuWebhookSecret != webhook || c.FeishuSecret != "legacy" {
+		t.Fatalf("disabled partial settings lost the legacy fields: %v", err)
+	}
+	c.FeishuAppSecret, c.FeishuReceiveIDType, c.FeishuReceiveID = "new-secret", "open_id", "ou_person"
+	c.FeishuNotifyEnabled = true
+	c, err = Decode(c.JSON())
+	if err != nil || !c.FeishuNotifyEnabled || c.FeishuReceiveID != "ou_person" ||
+		c.FeishuReceiveIDType != "open_id" || c.FeishuWebhook != "" || c.FeishuWebhookSecret != "" || c.FeishuSecret != "" {
+		t.Fatalf("application delivery did not replace the old settings: %v", err)
+	}
+}
+
+func TestFeishuAppValidation(t *testing.T) {
+	base := Defaults()
+	base.FeishuNotifyEnabled, base.FeishuAppID = true, "cli_fixture"
+	base.FeishuAppSecret, base.FeishuReceiveID = "SECRET", "oc_group"
+	for _, tc := range []struct {
+		field string
+		value string
+	}{
+		{"app_id", ""}, {"app_secret", ""}, {"receive_id", ""},
+		{"app_id", "app_invalid"}, {"app_id", "cli_\ninvalid"}, {"app_id", "cli_" + strings.Repeat("x", 125)},
+		{"app_secret", "SECRET with space"}, {"app_secret", "SECRET\x00"}, {"app_secret", strings.Repeat("x", 257)},
+		{"receive_id_type", "email"}, {"receive_id_type", "open_id"}, {"receive_id", "ou_person"},
+		{"receive_id", "oc_"}, {"receive_id", "oc_group\t"}, {"receive_id", "oc_" + strings.Repeat("x", 126)},
+	} {
+		var values map[string]any
+		if err := json.Unmarshal(base.JSON(), &values); err != nil {
+			t.Fatal(err)
+		}
+		values["feishu_"+tc.field] = tc.value
+		raw, _ := json.Marshal(values)
+		if _, err := Decode(raw); err == nil || strings.Contains(err.Error(), "SECRET") {
+			t.Fatalf("%s failed validation or redaction", tc.field)
+		}
 	}
 }
 

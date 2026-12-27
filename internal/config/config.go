@@ -95,6 +95,24 @@ type AccountSetting struct {
 	DesiredSchedulable *bool    `json:"desired_schedulable,omitempty"`
 }
 
+const RequestModeDubias = "dubias"
+
+// AccountRequest is submitted through the config bridge. The normalized
+// configuration retains only a receipt token, never a replayable command.
+type AccountRequest struct {
+	AccountID int64  `json:"account_id,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Prompt    string `json:"prompt,omitempty"`
+	Mode      string `json:"mode,omitempty"`
+	Samples   int    `json:"samples,omitempty"`
+	Token     string `json:"token,omitempty"`
+}
+
+// IsCommand distinguishes request payloads from an empty request or a token-only receipt.
+func (r AccountRequest) IsCommand() bool {
+	return r.AccountID != 0 || r.Prompt != "" || r.Model != "" || r.Mode != "" || r.Samples != 0
+}
+
 type Config struct {
 	AdminURL                 string                     `json:"admin_url"`
 	AdminAPIKey              string                     `json:"admin_api_key"`
@@ -105,9 +123,14 @@ type Config struct {
 	AccountCollectionSeconds int                        `json:"account_collection_seconds"`
 	CycleCollectionSeconds   int                        `json:"cycle_collection_seconds"`
 	FeishuNotifyEnabled      bool                       `json:"feishu_notify_enabled"`
-	FeishuWebhook            string                     `json:"feishu_webhook,omitempty"`
-	FeishuSecret             string                     `json:"feishu_secret,omitempty"`
+	FeishuAppID              string                     `json:"feishu_app_id,omitempty"`
+	FeishuAppSecret          string                     `json:"feishu_app_secret,omitempty"`
+	FeishuReceiveIDType      string                     `json:"feishu_receive_id_type"`
+	FeishuReceiveID          string                     `json:"feishu_receive_id,omitempty"`
 	FeishuCooldownSeconds    int                        `json:"feishu_cooldown_seconds"`
+	FeishuWebhook            string                     `json:"feishu_webhook,omitempty"`
+	FeishuWebhookSecret      string                     `json:"feishu_webhook_secret,omitempty"`
+	FeishuSecret             string                     `json:"feishu_secret,omitempty"`
 	UpstreamRatesEnabled     bool                       `json:"upstream_rates_enabled"`
 	AutomationEnabled        bool                       `json:"automation_enabled"`
 	PreviewMode              bool                       `json:"preview_mode"`
@@ -120,6 +143,7 @@ type Config struct {
 	PlatformQualityGrades    map[string]QualityGrades   `json:"platform_quality_grades,omitempty"`
 	PlatformFallbackLimit    map[string]int             `json:"platform_fallback_limit,omitempty"`
 	Rule                     Rule                       `json:"rule"`
+	AccountRequest           AccountRequest             `json:"account_request,omitzero"`
 }
 
 var groupIDs = []string{"always_on", "excellent", "good", "general", "reserve", "temporary"}
@@ -171,7 +195,8 @@ func Defaults() Config {
 		AccountIDs: []int64{}, AccountSettings: []AccountSetting{}, GroupPriorities: DefaultGroupPriorities(),
 		GroupRules:  groupRules,
 		PollSeconds: 60, WindowMinutes: 15, TimeoutSeconds: 15, UpstreamRatesEnabled: true,
-		Rule: rule, FeishuCooldownSeconds: 300, AccountCollectionSeconds: 20, CycleCollectionSeconds: 90,
+		Rule: rule, FeishuReceiveIDType: "chat_id", FeishuCooldownSeconds: 300,
+		AccountCollectionSeconds: 20, CycleCollectionSeconds: 90,
 	}
 }
 
@@ -201,7 +226,6 @@ func Decode(raw []byte) (Config, error) {
 	}
 	c.AdminURL, c.AdminAPIKey = strings.TrimSpace(c.AdminURL), strings.TrimSpace(c.AdminAPIKey)
 	c.ExecutorHostname = strings.TrimSpace(c.ExecutorHostname)
-	c.FeishuWebhook = strings.TrimSpace(c.FeishuWebhook)
 	if c.AdminURL != "" {
 		u, err := url.Parse(c.AdminURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
@@ -227,19 +251,8 @@ func Decode(raw []byte) (Config, error) {
 		c.CycleCollectionSeconds < c.AccountCollectionSeconds || c.CycleCollectionSeconds > 600 {
 		return c, errors.New("单账号采集超时须为 1–120 秒，整轮采集超时须在单账号超时与 600 秒之间")
 	}
-	if c.FeishuCooldownSeconds == 0 {
-		c.FeishuCooldownSeconds = 300
-	}
-	if c.FeishuCooldownSeconds < 30 || c.FeishuCooldownSeconds > 86400 {
-		return c, errors.New("飞书通知冷却时间须为 30–86400 秒")
-	}
-	if len(c.FeishuSecret) > 256 || strings.ContainsAny(c.FeishuSecret, "\r\n") {
-		return c, errors.New("飞书签名密钥无效")
-	}
-	if c.FeishuNotifyEnabled || c.FeishuWebhook != "" {
-		if err := validateFeishuWebhook(c.FeishuWebhook); err != nil {
-			return c, err
-		}
+	if err := c.normalizeFeishu(); err != nil {
+		return c, err
 	}
 	if len(c.AccountIDs) > 100 {
 		return c, errors.New("单个插件最多监控 100 个账号")
@@ -446,6 +459,33 @@ func Decode(raw []byte) (Config, error) {
 	if c.AutomationEnabled && c.PreviewMode {
 		return c, errors.New("调度预演与自动管理不能同时启用")
 	}
+	c.AccountRequest.Model = strings.TrimSpace(c.AccountRequest.Model)
+	c.AccountRequest.Prompt = strings.TrimSpace(c.AccountRequest.Prompt)
+	c.AccountRequest.Token = strings.TrimSpace(c.AccountRequest.Token)
+	if len(c.AccountRequest.Prompt) > 30000 || len(c.AccountRequest.Model) > 200 ||
+		len(c.AccountRequest.Token) > 128 || strings.ContainsAny(c.AccountRequest.Token, "\r\n") {
+		return c, errors.New("账号请求参数无效或过长")
+	}
+	if r := c.AccountRequest; r.IsCommand() {
+		if r.Token == "" || r.AccountID <= 0 || c.AdminURL == "" {
+			return c, errors.New("账号请求需要有效账号、请求标识和已保存的管理连接")
+		}
+		if !seen[r.AccountID] {
+			return c, errors.New("账号请求只能使用已监控的账号")
+		}
+		switch r.Mode {
+		case "":
+			if r.Prompt == "" || r.Samples != 0 {
+				return c, errors.New("普通账号请求需要填写提示词，不能指定指纹采样次数")
+			}
+		case RequestModeDubias:
+			if r.Prompt != "" || (r.Samples != 1 && r.Samples != 3) {
+				return c, errors.New("Dubias 指纹检测只支持采样 1 次或 3 次，不能指定自定义提示词")
+			}
+		default:
+			return c, errors.New("不支持的账号请求模式")
+		}
+	}
 	if c.AutomationEnabled || c.PreviewMode {
 		if c.AdminURL == "" || len(c.AccountIDs) == 0 || c.ExecutorHostname == "" {
 			return c, errors.New("自动管理需要管理连接、账号列表和唯一执行节点主机名")
@@ -454,17 +494,54 @@ func Decode(raw []byte) (Config, error) {
 	return c, nil
 }
 
-var feishuHookPath = regexp.MustCompile(`^/open-apis/bot/v2/hook/[A-Za-z0-9_-]{1,128}$`)
-
-func validateFeishuWebhook(value string) error {
-	if value == "" {
-		return errors.New("启用飞书通知时必须填写机器人 Webhook")
+var (
+	feishuAppID      = regexp.MustCompile(`^cli_[A-Za-z0-9_-]{1,124}$`)
+	feishuAppSecret  = regexp.MustCompile(`^[!-~]{1,256}$`)
+	feishuReceiveIDs = map[string]*regexp.Regexp{
+		"chat_id": regexp.MustCompile(`^oc_[A-Za-z0-9_-]{1,125}$`),
+		"open_id": regexp.MustCompile(`^ou_[A-Za-z0-9_-]{1,125}$`),
 	}
-	u, err := url.Parse(value)
-	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "open.feishu.cn") ||
-		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" ||
-		!feishuHookPath.MatchString(u.Path) {
-		return errors.New("飞书 Webhook 必须是 open.feishu.cn 的 HTTPS 机器人地址")
+)
+
+func (c *Config) normalizeFeishu() error {
+	if c.FeishuCooldownSeconds == 0 {
+		c.FeishuCooldownSeconds = 300
+	}
+	if c.FeishuCooldownSeconds < 30 || c.FeishuCooldownSeconds > 86400 {
+		return errors.New("飞书通知冷却时间须为 30–86400 秒")
+	}
+	if c.FeishuReceiveIDType == "" {
+		c.FeishuReceiveIDType = "chat_id"
+	}
+	idPattern := feishuReceiveIDs[c.FeishuReceiveIDType]
+	if idPattern == nil {
+		return errors.New("飞书接收类型须为群聊 chat_id 或个人 open_id")
+	}
+	// The host masks secret fields in its audit log. Keep the old webhook
+	// only under a masked key until application delivery is enabled.
+	if c.FeishuWebhook != "" {
+		if c.FeishuWebhookSecret != "" && c.FeishuWebhookSecret != c.FeishuWebhook {
+			return errors.New("飞书旧版 Webhook 配置冲突，请核对迁移设置")
+		}
+		c.FeishuWebhookSecret, c.FeishuWebhook = c.FeishuWebhook, ""
+	}
+	if c.FeishuWebhookSecret != "" && c.FeishuAppID == "" && c.FeishuAppSecret == "" && c.FeishuReceiveID == "" {
+		c.FeishuNotifyEnabled = false
+	}
+	if c.FeishuNotifyEnabled && (c.FeishuAppID == "" || c.FeishuAppSecret == "" || c.FeishuReceiveID == "") {
+		return errors.New("启用飞书通知时须填写 App ID、App Secret 和接收 ID")
+	}
+	if c.FeishuAppID != "" && !feishuAppID.MatchString(c.FeishuAppID) {
+		return errors.New("飞书 App ID 格式无效，应以 cli_ 开头")
+	}
+	if c.FeishuAppSecret != "" && !feishuAppSecret.MatchString(c.FeishuAppSecret) {
+		return errors.New("飞书 App Secret 格式无效，请检查长度和空白字符")
+	}
+	if c.FeishuReceiveID != "" && !idPattern.MatchString(c.FeishuReceiveID) {
+		return errors.New("飞书接收 ID 格式无效，群聊应以 oc_ 开头，个人应以 ou_ 开头")
+	}
+	if c.FeishuNotifyEnabled {
+		c.FeishuWebhookSecret, c.FeishuSecret = "", ""
 	}
 	return nil
 }

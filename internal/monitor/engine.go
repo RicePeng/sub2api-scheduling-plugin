@@ -220,30 +220,59 @@ type Event struct {
 }
 
 type Status struct {
-	Version           string             `json:"version"`
-	Hostname          string             `json:"hostname"`
-	Mode              string             `json:"mode"`
-	StorageReady      bool               `json:"storage_ready"`
-	SamplingActive    bool               `json:"sampling_active"`
-	SamplingSince     *time.Time         `json:"sampling_since,omitempty"`
-	Polling           bool               `json:"polling"`
-	LastPoll          *time.Time         `json:"last_poll"`
-	NextPoll          *time.Time         `json:"next_poll"`
-	OverallState      string             `json:"overall_state"`
-	OverallReason     string             `json:"overall_reason"`
-	SwitchCount       int                `json:"switch_count"`
-	Metrics           MonitoringMetrics  `json:"metrics"`
-	SwitchTimeline    []SwitchDecision   `json:"switch_timeline"`
-	FallbackTriggered bool               `json:"fallback_triggered"`
-	FallbackAt        *time.Time         `json:"fallback_at,omitempty"`
-	Error             string             `json:"error"`
-	Accounts          []AccountStatus    `json:"accounts"`
-	Events            []Event            `json:"events"`
-	ConfigAudit       []ConfigAuditEntry `json:"config_audit"`
-	Collection        *CollectionStatus  `json:"collection,omitempty"`
-	PreviewActions    []PreviewAction    `json:"preview_actions,omitempty"`
-	FeishuDelivery    *FeishuDelivery    `json:"feishu_delivery,omitempty"`
-	SnapshotError     string             `json:"snapshot_error,omitempty"`
+	Version           string                `json:"version"`
+	Hostname          string                `json:"hostname"`
+	Mode              string                `json:"mode"`
+	StorageReady      bool                  `json:"storage_ready"`
+	SamplingActive    bool                  `json:"sampling_active"`
+	SamplingSince     *time.Time            `json:"sampling_since,omitempty"`
+	Polling           bool                  `json:"polling"`
+	LastPoll          *time.Time            `json:"last_poll"`
+	NextPoll          *time.Time            `json:"next_poll"`
+	OverallState      string                `json:"overall_state"`
+	OverallReason     string                `json:"overall_reason"`
+	SwitchCount       int                   `json:"switch_count"`
+	Metrics           MonitoringMetrics     `json:"metrics"`
+	SwitchTimeline    []SwitchDecision      `json:"switch_timeline"`
+	FallbackTriggered bool                  `json:"fallback_triggered"`
+	FallbackAt        *time.Time            `json:"fallback_at,omitempty"`
+	Error             string                `json:"error"`
+	Accounts          []AccountStatus       `json:"accounts"`
+	Events            []Event               `json:"events"`
+	ConfigAudit       []ConfigAuditEntry    `json:"config_audit"`
+	Collection        *CollectionStatus     `json:"collection,omitempty"`
+	PreviewActions    []PreviewAction       `json:"preview_actions,omitempty"`
+	FeishuDelivery    *FeishuDelivery       `json:"feishu_delivery,omitempty"`
+	SnapshotError     string                `json:"snapshot_error,omitempty"`
+	AccountRequest    *AccountRequestStatus `json:"account_request,omitempty"`
+}
+
+type AccountRequestStatus struct {
+	AccountID   int64              `json:"account_id"`
+	Token       string             `json:"token"`
+	State       string             `json:"state"`
+	Model       string             `json:"model,omitempty"`
+	Mode        string             `json:"mode,omitempty"`
+	Samples     int                `json:"samples,omitempty"`
+	Completed   int                `json:"completed,omitempty"`
+	Fingerprint *FingerprintResult `json:"fingerprint,omitempty"`
+	HTML        string             `json:"html,omitempty"`
+	Error       string             `json:"error,omitempty"`
+	StartedAt   time.Time          `json:"started_at"`
+	EndedAt     *time.Time         `json:"ended_at,omitempty"`
+}
+
+// FingerprintResult contains only the ranking. The challenge and reply never
+// enter the status snapshot, monitoring history or persistent configuration.
+type FingerprintResult struct {
+	Matches     []FingerprintMatch `json:"matches"`
+	Confidence  *float64           `json:"confidence,omitempty"`
+	BankVersion string             `json:"bank_version"`
+}
+
+type FingerprintMatch struct {
+	Model string  `json:"model"`
+	Score float64 `json:"score"`
 }
 
 type CollectionStatus struct {
@@ -402,6 +431,23 @@ func New(version, hostname string) *Engine {
 	}
 }
 
+// MatchesConfig allows one-shot operations only against the active settings.
+func (e *Engine) MatchesConfig(c config.Config) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return bytes.Equal(c.JSON(), e.cfg.JSON())
+}
+
+func (e *Engine) MatchesConnection(c config.Config) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return sameConnection(e.cfg, c)
+}
+
+func sameConnection(a, b config.Config) bool {
+	return a.AdminURL == b.AdminURL && a.AdminAPIKey == b.AdminAPIKey && a.ExecutorHostname == b.ExecutorHostname
+}
+
 func (e *Engine) Apply(c config.Config) error {
 	if c.PreviewMode && c.AutomationEnabled {
 		return errors.New("请先停止自动管理")
@@ -496,6 +542,11 @@ func (e *Engine) Apply(c config.Config) error {
 			return fmt.Errorf("无法重置监控采样：%w", err)
 		}
 		e.status.SamplingSince = &ledger.SamplingSince
+	}
+	// Do not repopulate the request picker with names from the old host
+	// while the new connection's first account lookup is still in progress.
+	if !sameConnection(e.cfg, c) {
+		e.status.Accounts = nil
 	}
 	if wasAutomationEnabled != c.AutomationEnabled || e.cfg.PreviewMode != c.PreviewMode {
 		e.status.SamplingActive = false
@@ -665,8 +716,9 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		return
 	}
 	hostStore := store
-	api := e.newAPI(c)
-	defer api.Close()
+	source := e.newAPI(c)
+	defer source.Close()
+	api := source
 	ledger := &Ledger{Records: map[string]*ActionRecord{}, Events: []Event{}}
 	var realLedger *Ledger
 	if previewMode && executor {
@@ -770,30 +822,26 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			ids = append(ids, record.AccountID)
 		}
 	}
-	items := []*managedAccount{}
+	settings := make(map[int64]config.AccountSetting, len(c.AccountSettings))
+	for _, setting := range c.AccountSettings {
+		settings[setting.AccountID] = setting
+	}
+	accountBudget := time.Duration(c.AccountCollectionSeconds) * time.Second
+	reads := readAccounts(readCtx, source, ids, accountBudget)
+	if ctx.Err() != nil {
+		return
+	}
+	items := make([]*managedAccount, 0, len(ids))
 	unknownPlatforms := map[string]bool{}
 	identityComplete := true
-	accountBudget := time.Duration(c.AccountCollectionSeconds) * time.Second
-	for _, id := range ids {
-		if ctx.Err() != nil {
-			return
+	for i, id := range ids {
+		read := reads[i]
+		a, err := read.account, read.err
+		if simulation != nil && err == nil {
+			a = simulation.project(a)
 		}
-		skipped := errors.Is(readCtx.Err(), context.DeadlineExceeded)
-		accountStarted := time.Now()
-		accountCtx, stopAccount := context.WithTimeout(readCtx, accountBudget)
-		var a adminapi.Account
-		err := accountCtx.Err()
-		if err == nil {
-			a, err = api.Account(accountCtx, id)
-		}
-		timedOut := errors.Is(accountCtx.Err(), context.DeadlineExceeded)
-		if timedOut {
-			err = context.DeadlineExceeded
-		}
-		stopAccount()
-		accountElapsed := time.Since(accountStarted)
-		setting := accountSetting(c, id)
-		item := &managedAccount{setting: setting, selected: selected[id], snapshot: rates[id], collectionElapsed: accountElapsed, row: AccountStatus{ID: id, Group: setting.Group, Fallback: setting.Fallback, RateMode: setting.RateMode, FixedRate: setting.FixedRate, DesiredSchedulable: setting.DesiredSchedulable,
+		setting := accountSetting(settings, id)
+		item := &managedAccount{setting: setting, selected: selected[id], snapshot: rates[id], collectionElapsed: read.elapsed, row: AccountStatus{ID: id, Group: setting.Group, Fallback: setting.Fallback, RateMode: setting.RateMode, FixedRate: setting.FixedRate, DesiredSchedulable: setting.DesiredSchedulable,
 			State: "unknown", UpdatedAt: now}}
 		row := &item.row
 		items = append(items, item)
@@ -804,10 +852,10 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			row.Error = err.Error()
 			if s.SamplingActive && selected[id] {
 				row.SampleState = "failed"
-				if skipped {
+				if read.skipped {
 					row.SampleState, row.Error = "skipped", "整轮采集时间已用完"
 					collection.SkippedAccounts++
-				} else if timedOut || errors.Is(err, context.DeadlineExceeded) {
+				} else if errors.Is(err, context.DeadlineExceeded) {
 					row.SampleState, row.Error = "timeout", "账号信息读取超时"
 					collection.TimeoutAccounts++
 				}
@@ -887,124 +935,40 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			}
 		}
 	}
-	for _, item := range items {
-		if !s.SamplingActive || !item.readOK || !item.selected || item.account.Type != "apikey" {
-			continue
-		}
-		accountStarted := time.Now()
-		row := &item.row
-		if readCtx.Err() != nil {
-			row.SampleState, row.Error = "skipped", joinError(row.Error, "整轮采集时间已用完")
-			collection.SkippedAccounts++
-			if groupRank(item.setting.Group) < len(callGroups) {
-				unknownPlatforms[item.account.Platform] = true
+	if s.SamplingActive {
+		// Only reads run concurrently. Reconcile results in configured order before any writes.
+		parallelReads(len(items), func(i int) {
+			item := items[i]
+			if item.readOK && item.selected && item.account.Type == "apikey" {
+				collectUsage(readCtx, api, store, ledger, ledgerOK, c, item, now, accountBudget)
 			}
-			continue
+		})
+		if ctx.Err() != nil {
+			return
 		}
-		accountCtx, stopAccount := context.WithTimeout(readCtx, accountBudget-item.collectionElapsed)
-		since := ledger.SamplingSince
-		record := ledger.Records[strconv.FormatInt(item.account.ID, 10)]
-		rule := config.NormalizeRule(c.GroupRule(item.account.Platform, item.setting.Group))
-		if record != nil && record.SampleSince != nil {
-			if since.IsZero() || record.SampleSince.After(since) {
-				since = *record.SampleSince
+		for _, item := range items {
+			if !item.selected {
+				continue
 			}
-		}
-		policyChanged := record != nil && (record.Group != item.setting.Group || record.Platform != item.account.Platform ||
-			policyDiffersForHealth(record.Policy, rule))
-		if policyChanged {
-			since = now // A changed policy starts a fresh window; retain session history.
-		}
-		if executor && ledgerOK {
-			item.history = readQualityHistory(accountCtx, store, c, row, ledger.SamplingSince)
-			if record != nil && policyChanged && record.Group != item.setting.Group && item.history != nil {
-				item.history.History = nil
-				item.history.LastSample = ""
-				item.recordResetHistory = true
+			collection.UsagePages += item.usagePages
+			if elapsed := item.collectionElapsed.Milliseconds(); item.row.SampleState != "skipped" &&
+				(collection.SlowestAccountID == 0 || elapsed > collection.SlowestDurationMs) {
+				collection.SlowestAccountID, collection.SlowestDurationMs = item.row.ID, elapsed
 			}
-			if record != nil && record.QualityScope == accountQualityScope && !policyChanged && item.history != nil {
-				var pages int
-				item.priorQualityWindows, item.priorQualityPending, pages = retryPriorQualityHistory(accountCtx, api, row, record, rule, item.history)
-				collection.UsagePages += pages
+			if !item.readOK {
+				continue // Identity failures were counted before the usage scan.
 			}
-		}
-		// Avoid stopping at a dispatch-only cursor: missing diagnostic history
-		// still needs the older pages. A saved history cursor is safe for both.
-		anchor := legacyQualityAnchor(record)
-		if item.history != nil {
-			anchor = latestSample(anchor, item.history.LastSample)
-		}
-		if record != nil && record.QualityHistoryRetry != nil {
-			anchor = latestSample(anchor, record.QualityHistoryRetry.Through)
-		}
-		w, readErr := api.RecentUsageSince(accountCtx, item.account.ID, since, now, rule.MinInputTokens, anchor)
-		timedOut := errors.Is(accountCtx.Err(), context.DeadlineExceeded) || errors.Is(readErr, context.DeadlineExceeded)
-		if timedOut {
-			item.priorQualityWindows = nil
-			w = adminapi.Window{PagesRead: w.PagesRead}
-			readErr = context.DeadlineExceeded
-			if groupRank(item.setting.Group) < len(callGroups) {
-				unknownPlatforms[item.account.Platform] = true
-			}
-		}
-		stopAccount()
-		collection.UsagePages += w.PagesRead
-		elapsed := (item.collectionElapsed + time.Since(accountStarted)).Milliseconds()
-		if collection.SlowestAccountID == 0 || elapsed > collection.SlowestDurationMs {
-			collection.SlowestAccountID, collection.SlowestDurationMs = item.account.ID, elapsed
-		}
-		row.Requests, row.InputTokens, row.CacheCreationTokens, row.CacheReadTokens =
-			w.Requests, w.InputTokens, w.CacheCreationTokens, w.CacheReadTokens
-		if row.AccountRate == nil && w.AccountRate != nil {
-			row.AccountRate = w.AccountRate
-		}
-		row.Complete, row.CacheRatio = readErr == nil && w.Complete, w.CacheRatio
-		row.AverageFirstTokenMs, row.FirstTokenSamples = w.AverageFirstTokenMs, w.FirstTokenSamples
-		row.MinInputTokens, row.ExcludedSmallRequests, row.ExcludedUnknownRequests =
-			w.MinInputTokens, w.ExcludedSmallRequests, w.ExcludedUnknownRequests
-		row.FirstTokenLimitReached = w.FirstTokenLimitReached
-		row.SampleKey, row.SampleEndKey, row.FirstTokenSampleKey = w.SampleKey, w.SampleEndKey, w.FirstTokenSampleKey
-		if readErr == nil && item.history != nil {
-			w.SealQuality(since, anchor, qualityWindowMaxAge(rule))
-			if w.QualityCurrent != nil && !w.QualityCurrent.WindowKnown && record != nil &&
-				record.QualityScope == accountQualityScope && record.LastQualityWindow != "" {
-				// A failed history write can leave its cursor behind the scan cap.
-				// The actions ledger still identifies a safe window boundary.
-				w.SealQuality(since, record.LastQualityWindow, qualityWindowMaxAge(rule))
-				if w.QualityCurrent.WindowKnown {
-					needed := qualityHistoryLimit - len(w.QualityWindows)
-					predecessors := w.QualityPredecessors(since, record.LastQualityWindow, needed, qualityWindowMaxAge(rule))
-					item.priorQualityWindows = append(item.priorQualityWindows, predecessors...)
-					if len(predecessors) < needed {
-						row.Error = joinError(row.Error, "采集上限内无法补齐先前质量窗口历史")
-					}
-				}
-			}
-			row.quality, item.qualityWindows = w.QualityCurrent, w.QualityWindows
-		}
-		row.QualityScanLimitReached = w.QualityScanLimitReached
-		row.UsageErrors = w.UsageErrors
-		if current := row.quality; current != nil && current.WindowKnown {
-			row.OutputTokens, row.TotalCost, row.ActualCost = current.OutputTokens, current.TotalCost, current.ActualCost
-			row.TotalTokens = current.InputTokens + current.OutputTokens + current.CacheCreationTokens + current.CacheReadTokens
-			if current.DurationSamples > 0 {
-				average := float64(current.DurationMs) / float64(current.DurationSamples)
-				row.AverageDurationMs = &average
-			}
-		}
-		if readErr != nil {
-			row.SampleState = "failed"
-			if timedOut {
-				row.SampleState, readErr = "timeout", errors.New("账号用量采集超时")
+			switch item.row.SampleState {
+			case "timeout":
 				collection.TimeoutAccounts++
+			case "skipped":
+				collection.SkippedAccounts++
+			default:
+				continue
 			}
-			row.Error = joinError(row.Error, readErr.Error())
-		} else if row.quality == nil || !row.quality.WindowKnown {
-			row.SampleState = "unconfirmed"
-		} else if row.quality.Requests == 0 {
-			row.SampleState = "no_samples"
-		} else {
-			row.SampleState = "collecting"
+			if groupRank(item.setting.Group) < len(callGroups) {
+				unknownPlatforms[item.account.Platform] = true
+			}
 		}
 	}
 	if executor && ledgerOK && ctx.Err() == nil {
@@ -1128,8 +1092,8 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			capture := !previewMode && s.SamplingActive && identityComplete && len(unknownPlatforms) == 0
 			s.Metrics.History, s.SnapshotError = loadMonitoringHistory(ctx, hostStore, c, s.Metrics, capture, now)
 		}
-		if !previewMode {
-			e.feishu.observe(parent, c, s, ledger, ledgerOK, now)
+		if !previewMode && ctx.Err() == nil {
+			e.feishu.observe(parent, c, s, ledger, ledgerOK, e.clock().UTC())
 		}
 	}
 	if len(c.AccountIDs) == 0 && len(ledger.Records) == 0 {
@@ -1167,19 +1131,16 @@ func joinError(a, b string) string {
 	return a + "；" + b
 }
 
-func accountSetting(c config.Config, id int64) config.AccountSetting {
-	for _, setting := range c.AccountSettings {
-		if setting.AccountID == id {
-			if setting.Group == "" {
-				setting.Group = "temporary"
-			}
-			if setting.RateMode == "" || setting.RateMode == "account" {
-				setting.RateMode = "upstream"
-			}
-			return setting
-		}
+func accountSetting(settings map[int64]config.AccountSetting, id int64) config.AccountSetting {
+	setting := settings[id]
+	setting.AccountID = id
+	if setting.Group == "" {
+		setting.Group = "temporary"
 	}
-	return config.AccountSetting{AccountID: id, Group: "temporary", RateMode: "upstream"}
+	if setting.RateMode == "" || setting.RateMode == "account" {
+		setting.RateMode = "upstream"
+	}
+	return setting
 }
 
 func applyRateChoice(row *AccountStatus, setting config.AccountSetting, snapshot *adminapi.RateSnapshot, upstreamRatesEnabled bool, now time.Time) {

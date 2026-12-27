@@ -17,7 +17,7 @@
         <span>账号调用管理</span>
       </a>
       <div class="topbar-right">
-        <span class="version-label" id="top-version">v0.1.6</span>
+        <span class="version-label" id="top-version">v0.1.7-dev</span>
         <span class="preview-tag"><span class="preview-dot"></span><span id="bridge-state">正在连接宿主</span></span>
       </div>
     </header>
@@ -31,6 +31,7 @@
         </div>
         <div class="runtime-state"><span class="state-indicator"></span><span>插件管理</span><span class="separator">|</span><span id="automation-status">待设置账号倍率</span></div>
       </section>
+      <p id="runtime-error" class="inline-error error" role="status" hidden></p>
       <p id="action-message" class="inline-error" role="status" aria-live="polite" hidden></p>
 
       <nav class="section-nav" aria-label="页面目录">
@@ -66,7 +67,15 @@
       <section class="view" id="view-monitor" aria-labelledby="monitor-heading">
         <div class="view-heading">
           <div><h2 id="monitor-heading">账号监控</h2><p>展示质量等级、当前进度和最近 3 个完整窗口。每窗采样 20 次。</p></div>
-          <div class="monitor-refresh"><span class="state-indicator"></span><span id="monitor-poll-label">采样未启用</span><span id="monitor-countdown" class="monitor-countdown">未启用请求</span><button id="manual-poll" class="button manual-poll-button" type="button" disabled>手动请求</button></div>
+          <div class="monitor-refresh">
+            <span class="state-indicator"></span><span id="monitor-poll-label">采样未启用</span><span id="monitor-countdown" class="monitor-countdown">未启用采集</span>
+            <div class="button-group">
+              <button id="manual-poll" class="button manual-poll-button" type="button" disabled>手动采集</button>
+              <button id="open-account-request" class="button primary" type="button" aria-haspopup="dialog" aria-controls="account-request-dialog" title="发送自定义提示词或检测 Dubias 指纹">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 9 15m12-12-7 18-5-6-6-5Z"/></svg>账号请求
+              </button>
+            </div>
+          </div>
         </div>
         <details class="quality-grading-guide">
           <summary>质量等级说明</summary>
@@ -141,10 +150,17 @@
             <div class="setting-row setting-row-input"><div><strong>单账号采集上限</strong><span>账号信息和用量读取共用的时间预算。</span></div><div class="unit-input"><input id="account-collection-seconds" aria-label="单账号采集上限" type="number" min="1" max="120" step="1" value="20"><span>秒</span></div></div>
             <div class="setting-row setting-row-input"><div><strong>整轮采集上限</strong><span>预算用完后跳过剩余账号。</span></div><div class="unit-input"><input id="cycle-collection-seconds" aria-label="整轮采集上限" type="number" min="1" max="600" step="1" value="90"><span>秒</span></div></div>
           </section>
-          <section class="rule-section">
-            <div class="rule-section-head"><div><h3>飞书通知</h3><p>告警覆盖账号异常、托底、连续 3 轮采集失败及宿主 KV 不可用。</p></div><label class="check-line"><input id="feishu-notify-enabled" type="checkbox"><span>启用</span></label></div>
-            <label class="field"><span>机器人 Webhook</span><input id="feishu-webhook" type="password" autocomplete="new-password" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"></label>
-            <label class="field"><span>签名密钥（选填）</span><input id="feishu-secret" type="password" autocomplete="new-password" maxlength="256"></label>
+          <section class="rule-section feishu-notifications" aria-labelledby="feishu-heading">
+            <div class="rule-section-head"><div><h3 id="feishu-heading">飞书通知</h3><p>应用机器人在账号异常、托底、连续 3 轮采集失败或宿主 KV 不可用时发送告警。</p></div><label class="check-line"><input id="feishu-notify-enabled" type="checkbox" aria-label="启用飞书通知"><span>启用</span></label></div>
+            <p id="feishu-migration-note" role="status" hidden>旧版 Webhook 通知已暂停。请填写应用凭据和接收 ID，重新勾选“启用”并保存规则。</p>
+            <div class="feishu-fields">
+              <label class="field"><span>App ID</span><input id="feishu-app-id" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="cli_…" aria-describedby="feishu-app-hint"></label>
+              <label class="field"><span>App Secret</span><input id="feishu-app-secret" type="password" autocomplete="new-password" maxlength="256" placeholder="应用密钥"></label>
+              <p id="feishu-app-hint" class="field-help">请为企业自建应用启用机器人，并开通 <code>im:message:send_as_bot</code> 权限。</p>
+              <label class="field"><span>接收对象</span><select id="feishu-receive-id-type" aria-describedby="feishu-receive-hint"><option value="chat_id">群聊（chat_id）</option><option value="open_id">个人（open_id）</option></select></label>
+              <label class="field"><span>接收 ID</span><input id="feishu-receive-id" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="oc_…" aria-describedby="feishu-receive-hint"></label>
+              <p id="feishu-receive-hint" class="field-help">请先将应用机器人加入目标群聊，再填写以 oc_ 开头的群 ID。</p>
+            </div>
             <div class="setting-row setting-row-input"><div><strong>相同告警冷却</strong></div><div class="unit-input"><input id="feishu-cooldown-seconds" aria-label="相同告警冷却" type="number" min="30" max="86400" step="1" value="300"><span>秒</span></div></div>
           </section>
           <section class="rule-section">
@@ -179,7 +195,7 @@
             <dl class="runtime-grid">
               <div><dt>运行模式</dt><dd id="runtime-mode">未连接</dd></div>
               <div><dt>恢复记录存储</dt><dd id="runtime-storage">—</dd></div>
-              <div><dt>插件版本</dt><dd id="runtime-version">0.1.6</dd></div>
+              <div><dt>插件版本</dt><dd id="runtime-version">0.1.7-dev</dd></div>
               <div><dt>最近采集</dt><dd id="runtime-last-poll">—</dd></div>
               <div><dt>下次采集</dt><dd id="runtime-next-poll">—</dd></div>
               <div><dt>最近一轮</dt><dd id="runtime-collection">—</dd></div>
@@ -250,6 +266,14 @@
       <div class="dialog-actions"><button class="button" type="button" data-close-dialog>取消</button><button class="button primary" id="edit-save-button" type="button">保存修改</button></div>
     </form>
   </dialog>
+  <dialog id="account-request-dialog" class="account-dialog" aria-labelledby="account-request-title">
+    <section class="runtime-detail-panel">
+      <div class="dialog-head"><h2 id="account-request-title">账号请求</h2><button class="icon-close" id="close-account-request" type="button" aria-label="关闭">×</button></div>
+      <label class="field-label" for="request-account-select">API Key 账号</label>
+      <select id="request-account-select" autofocus></select>
+      <div id="account-request-slot"></div>
+    </section>
+  </dialog>
   <dialog id="runtime-detail-dialog" class="account-dialog runtime-detail-dialog" aria-labelledby="runtime-detail-title">
     <section class="runtime-detail-panel">
       <div class="dialog-head"><div><div class="eyebrow">运行详情</div><h2 id="runtime-detail-title">账号运行状态</h2></div><button class="icon-close" type="button" data-close-runtime aria-label="关闭">×</button></div>
@@ -277,6 +301,44 @@
         <h3>实时切除快照</h3>
         <p class="runtime-scan-note" id="runtime-instant-reason"></p>
         <ol id="runtime-instant-samples"></ol>
+      </section>
+      <section class="runtime-account-events runtime-account-request" id="runtime-account-request" hidden>
+        <h3>账号请求</h3>
+        <div class="request-toolbar">
+          <div class="request-modes" role="group" aria-label="请求方式">
+            <button id="request-mode-custom" type="button" aria-pressed="true">自定义提示词</button>
+            <button id="request-mode-dubias" type="button" aria-pressed="false">Dubias 指纹</button>
+          </div>
+          <span class="runtime-scan-note" id="runtime-account-request-state" role="status">未发送</span>
+        </div>
+        <label class="field-label" for="runtime-account-request-model">模型（可选）</label>
+        <input id="runtime-account-request-model" maxlength="200" placeholder="留空使用该账号首个可用模型">
+        <div id="custom-request-options">
+          <label class="field-label" for="runtime-account-request-prompt">自定义提示词</label>
+          <textarea id="runtime-account-request-prompt" rows="6" maxlength="30000" placeholder="例如：用 HTML 和 CSS 画一只蓝色小鸟，只返回完整的 HTML 文档。"></textarea>
+          <p class="runtime-scan-note">OpenAI 账号仅支持 Chat Completions。返回完整 HTML 后可在下方预览。</p>
+        </div>
+        <div id="dubias-options" hidden>
+          <label class="field-label" for="dubias-samples">检测次数</label>
+          <select id="dubias-samples">
+            <option value="1">快速检测 · 1 次请求，查看初步排名</option>
+            <option value="3">完整检测 · 最多 3 次请求，可查看置信度</option>
+          </select>
+          <p class="runtime-scan-note">仅支持 OpenAI Chat Completions 文本模型。Dubias 会自动发送数字问题，在插件本地比对指纹。遇到错误即停止。</p>
+        </div>
+        <div class="dialog-actions runtime-account-request-actions">
+          <span class="runtime-scan-note">使用宿主保存的账号密钥，每次请求都会消耗额度。</span>
+          <button class="button primary" id="runtime-account-request-send" type="button">发送请求</button>
+        </div>
+        <p class="runtime-scan-note" id="runtime-account-request-error" role="alert" hidden></p>
+        <section id="dubias-result" aria-label="Dubias 指纹结果" aria-live="polite" hidden>
+          <div class="dubias-result-head"><strong id="dubias-summary"></strong><span id="dubias-confidence"></span></div>
+          <p class="runtime-scan-note" id="dubias-source"></p>
+          <div class="dubias-table-head"><span>候选模型</span><span>匹配分</span></div>
+          <ol id="dubias-matches"></ol>
+          <p class="runtime-scan-note">匹配分用于排序。排名仅限参考库中的模型，不能据此确认实际模型身份。</p>
+        </section>
+        <iframe id="runtime-account-request-preview" title="账号返回 HTML 预览" sandbox="allow-scripts" hidden></iframe>
       </section>
       <dl class="runtime-detail-grid" id="runtime-diagnostics" hidden>
         <div><dt>状态开始时间</dt><dd id="runtime-detail-status-since"></dd></div>

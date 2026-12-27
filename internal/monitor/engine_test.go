@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,6 +123,7 @@ func (s *memoryStore) Set(_ context.Context, key string, value []byte) error {
 }
 
 type fakeAPI struct {
+	usageMu            sync.Mutex
 	accounts           map[int64]adminapi.Account
 	accountErrors      map[int64]error
 	usage              map[int64]adminapi.Window
@@ -155,6 +157,8 @@ func (f *fakeAPI) Account(_ context.Context, id int64) (adminapi.Account, error)
 	return a, nil
 }
 func (f *fakeAPI) RecentUsageSince(_ context.Context, id int64, since, _ time.Time, minInputTokens int64, _ ...string) (adminapi.Window, error) {
+	f.usageMu.Lock()
+	defer f.usageMu.Unlock()
 	f.usageReads++
 	f.lastUsageSince = since
 	if f.usageThresholds == nil {

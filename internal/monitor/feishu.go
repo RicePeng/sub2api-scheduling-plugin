@@ -1,14 +1,8 @@
 package monitor
 
 import (
-	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -27,15 +21,20 @@ type FeishuDelivery struct {
 }
 
 type feishuSettings struct {
-	enabled            bool
-	webhook, secret    string
-	adminURL, executor string
-	cooldown           int
+	enabled                  bool
+	appID, appSecret         string
+	receiveIDType, receiveID string
+	adminURL, executor       string
+	cooldown                 int
 }
 
 func notificationSettings(c config.Config) feishuSettings {
-	return feishuSettings{c.FeishuNotifyEnabled && c.AutomationEnabled && !c.PreviewMode,
-		c.FeishuWebhook, c.FeishuSecret, c.AdminURL, c.ExecutorHostname, c.FeishuCooldownSeconds}
+	return feishuSettings{
+		enabled: c.FeishuNotifyEnabled && c.AutomationEnabled && !c.PreviewMode,
+		appID:   c.FeishuAppID, appSecret: c.FeishuAppSecret,
+		receiveIDType: c.FeishuReceiveIDType, receiveID: c.FeishuReceiveID,
+		adminURL: c.AdminURL, executor: c.ExecutorHostname, cooldown: c.FeishuCooldownSeconds,
+	}
 }
 
 type feishuAlert struct {
@@ -47,6 +46,7 @@ type feishuNotifier struct {
 	mu        sync.Mutex
 	settings  feishuSettings
 	client    *http.Client // Optional test transport.
+	token     feishuToken
 	inFlight  bool
 	cancel    context.CancelFunc
 	revision  uint64
@@ -76,6 +76,7 @@ func (n *feishuNotifier) configureLocked(settings feishuSettings) {
 		n.cancel()
 	}
 	n.settings, n.cancel, n.delivery, n.inFlight = settings, nil, nil, false
+	n.token = feishuToken{}
 	n.revision++
 	n.failures, n.lastTry, n.delivered = map[int64]int{}, map[string]time.Time{}, map[string]bool{}
 }
@@ -87,7 +88,7 @@ func (n *feishuNotifier) observe(ctx context.Context, c config.Config, s Status,
 	defer n.mu.Unlock()
 	settings := notificationSettings(c)
 	n.configureLocked(settings)
-	if !settings.enabled || settings.webhook == "" {
+	if !settings.enabled || settings.appID == "" || settings.appSecret == "" || settings.receiveID == "" {
 		return
 	}
 	configured := make(map[int64]bool, len(c.AccountIDs))
@@ -137,6 +138,13 @@ func (n *feishuNotifier) observe(ctx context.Context, c config.Config, s Status,
 	for _, a := range alerts {
 		active[a.key] = true
 	}
+	// A skipped collection has no new observation. It cannot clear a known
+	// failure's cooldown, and must not by itself trigger another alert.
+	for id, count := range failures {
+		if count >= collectionAlertThreshold {
+			active["collection:"+strconv.FormatInt(id, 10)] = true
+		}
+	}
 	for key := range n.lastTry {
 		if !active[key] && (kvReady || !strings.HasPrefix(key, "fallback:")) {
 			delete(n.lastTry, key)
@@ -162,16 +170,19 @@ func (n *feishuNotifier) observe(ctx context.Context, c config.Config, s Status,
 	}
 	deliverCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	n.inFlight, n.cancel = true, cancel
-	revision, client := n.revision, n.client
+	// Work on a private copy. A late result from a previous configuration
+	// must not restore its token or delivery state after a change.
+	revision, client, token := n.revision, n.client, n.token
 	go func() {
 		defer cancel()
-		state, message := deliverFeishu(deliverCtx, client, settings, strings.Join(lines, "\n"), now)
+		state, message := deliverFeishu(deliverCtx, client, settings, strings.Join(lines, "\n"), now, &token)
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		if revision != n.revision {
 			return
 		}
 		n.inFlight, n.cancel = false, nil
+		n.token = token
 		n.delivery = &FeishuDelivery{State: state, Message: message, Time: time.Now().UTC()}
 		if state == "sent" {
 			for _, a := range selected {
@@ -181,50 +192,4 @@ func (n *feishuNotifier) observe(ctx context.Context, c config.Config, s Status,
 			}
 		}
 	}()
-}
-
-func deliverFeishu(ctx context.Context, client *http.Client, settings feishuSettings, text string, now time.Time) (string, string) {
-	payload := struct {
-		MsgType   string            `json:"msg_type"`
-		Content   map[string]string `json:"content"`
-		Timestamp string            `json:"timestamp,omitempty"`
-		Sign      string            `json:"sign,omitempty"`
-	}{MsgType: "text", Content: map[string]string{"text": text}}
-	if settings.secret != "" {
-		payload.Timestamp = strconv.FormatInt(now.Unix(), 10)
-		mac := hmac.New(sha256.New, []byte(payload.Timestamp+"\n"+settings.secret))
-		payload.Sign = base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return "failed", "飞书消息编码失败"
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, settings.webhook, bytes.NewReader(body))
-	if err != nil {
-		return "failed", "飞书机器人地址无效"
-	}
-	req.Header.Set("Content-Type", "application/json")
-	httpClient := http.Client{}
-	if client != nil {
-		httpClient.Transport = client.Transport
-	}
-	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return "failed", "飞书机器人连接失败"
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "failed", fmt.Sprintf("飞书机器人返回 HTTP %d", resp.StatusCode)
-	}
-	var result struct {
-		Code       *int `json:"code"`
-		StatusCode *int `json:"StatusCode"`
-	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result) != nil ||
-		(result.Code == nil && result.StatusCode == nil) ||
-		(result.Code != nil && *result.Code != 0) || (result.StatusCode != nil && *result.StatusCode != 0) {
-		return "failed", "飞书机器人拒绝消息或返回无效结果"
-	}
-	return "sent", "飞书通知已送达"
 }

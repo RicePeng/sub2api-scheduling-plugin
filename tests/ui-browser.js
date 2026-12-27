@@ -159,6 +159,19 @@
     (await ui.locator('#audit-list').innerText()).includes('调度组 excellent / 优先级') &&
     (await ui.locator('#audit-list').innerText()).includes('6 → 7'),
     'configuration audit displays before and after values');
+  await ui.locator('#audit-list').evaluate((node) => {
+    window.unchangedPanels = [node.firstElementChild, document.querySelector('#monitoring-trend-list svg'),
+      document.querySelector('#monitoring-timeline-list li')].filter(Boolean);
+  });
+  await page.evaluate(() => { window.mock.snapshot.error = '短暂采集失败'; });
+  await poll();
+  await ui.locator('#runtime-error').getByText('短暂采集失败').waitFor();
+  await page.evaluate(() => { window.mock.snapshot.error = ''; });
+  await poll();
+  await ui.locator('#runtime-error').waitFor({ state: 'hidden' });
+  assert(await ui.locator('#audit-list').evaluate(() => window.unchangedPanels.every((node) => node.isConnected)),
+    'unchanged trend, audit and timeline panels survive status refreshes');
+  checks.push('stable monitoring panels and cleared transient errors');
   await ui.locator('#platform-select').selectOption('openai');
   await row('2081').getByText('主力 API Key', { exact: true }).waitFor();
   assert(await row('2081').locator('.account-base-url').getAttribute('href') === 'https://relay.example.com/v1' &&
@@ -173,7 +186,7 @@
   const unavailable = (group) => monitor.locator(`[data-monitor-group="${group}"] .exception-area`);
   const schedule = (id) => monitor.locator(`[data-monitor-account-id="${id}"] .schedule-state`);
   assert((await monitor.locator('.monitor-table thead').first().innerText()).includes('调度情况'), 'monitor has an explicit scheduling column');
-  assert(await ui.locator('#manual-poll').isDisabled() && await ui.locator('#monitor-countdown').innerText() === '未启用请求', 'manual collection is disabled while monitoring is off');
+  assert(await ui.locator('#manual-poll').isDisabled() && await ui.locator('#monitor-countdown').innerText() === '未启用采集', 'manual collection is disabled while monitoring is off');
   assert(await monitor.locator('.monitor-group-card').count() === 2 && await monitor.locator('.exception-area').count() === 2, 'only populated call groups render, including an unavailable-only group');
   assert(await monitor.locator('.exception-area').evaluateAll((nodes) => nodes.every((node) => {
     const heading = node.querySelector('.exception-heading strong');
@@ -451,7 +464,7 @@
   const manualMonitorRow = await monitorRow('2081').elementHandle();
   const manualStamp = await stampStatus();
   await ui.locator('#manual-poll').click();
-  await ui.locator('#monitor-countdown').getByText('正在请求…').waitFor();
+  await ui.locator('#monitor-countdown').getByText('正在采集…').waitFor();
   await waitForStatus(manualStamp);
   assert(await ui.locator('#manual-poll').isDisabled() && await manualMonitorRow.evaluate((node) => node.isConnected),
     'manual snapshot updates polling controls without rebuilding the monitor row');
@@ -461,7 +474,7 @@
     window.mock.snapshot.sampling_since === before.session, beforeManual), 'manual request uses its returned snapshot without an extra status read, save or session reset');
   await page.evaluate(() => Object.assign(window.mock.snapshot, { polling: false, last_poll: new Date().toISOString(), next_poll: new Date(Date.now() + 60000).toISOString() }));
   await poll();
-  assert(!(await ui.locator('#manual-poll').isDisabled()) && (await ui.locator('#monitor-countdown').innerText()).startsWith('下次请求 '), 'completion restores manual request and countdown');
+  assert(!(await ui.locator('#manual-poll').isDisabled()) && (await ui.locator('#monitor-countdown').innerText()).startsWith('下次采集 '), 'completion restores manual collection and countdown');
   const fallbackPolls = await page.evaluate(() => {
     window.mock.omitTestSnapshot = true;
     return window.mock.requests.filter((r) => r.type === 'plugin.status').length;
@@ -1196,22 +1209,48 @@
   checks.push('current-platform restore, unsaved cross-platform draft isolation, and customized token thresholds');
   checks.push('independent platform quality grade bounds, ordering, save/reset, dynamic legend and runtime badges');
   checks.push('latest three completed windows, separate live progress, per-window exclusions, and session-bound history');
-  const feishuURL = 'https://open.feishu.cn/open-apis/bot/v2/hook/fixture';
+  const feishuApp = 'cli_a123456789abcdef';
+  const feishuSecret = 'feishu-app-secret-canary';
+  const feishuChat = 'oc_0123456789abcdef0123456789abcdef';
+  const feishuUser = 'ou_0123456789abcdef0123456789abcdef';
+  const receiveType = ui.locator('#feishu-receive-id-type');
+  const receiveID = ui.locator('#feishu-receive-id');
   await ui.locator('#feishu-notify-enabled').check();
-  await ui.locator('#feishu-webhook').fill(feishuURL);
-  await ui.locator('#feishu-secret').fill('fixture-signing-key');
+  assert(await receiveType.inputValue() === 'chat_id' && await ui.locator('#feishu-app-secret').getAttribute('type') === 'password',
+    'Feishu defaults to group delivery and masks the app secret');
+  await ui.locator('#feishu-app-id').fill(feishuApp);
+  await ui.locator('#feishu-app-secret').fill(feishuSecret);
+  await receiveID.fill(feishuChat);
+  await ui.locator('#feishu-cooldown-seconds').fill('360');
   await ui.locator('#platform-fallback-limit').fill('0');
   await ui.locator('#instant-eviction-hits').fill('4');
   await save(() => ui.locator('#save-rules').click());
   const operationConfig = await saved();
-  assert(operationConfig.feishu_notify_enabled && operationConfig.feishu_webhook === feishuURL &&
-    operationConfig.feishu_secret === 'fixture-signing-key' && operationConfig.platform_fallback_limit.openai === 0 &&
-    operationConfig.rule.instant_eviction_hits === 4, 'Feishu, explicit zero fallback and global live eviction survive save');
+  assert(operationConfig.feishu_notify_enabled && operationConfig.feishu_app_id === feishuApp &&
+    operationConfig.feishu_app_secret === feishuSecret && operationConfig.feishu_receive_id_type === 'chat_id' &&
+    operationConfig.feishu_receive_id === feishuChat && operationConfig.feishu_cooldown_seconds === 360 &&
+    !operationConfig.feishu_webhook && !operationConfig.feishu_secret && operationConfig.platform_fallback_limit.openai === 0 &&
+    operationConfig.rule.instant_eviction_hits === 4, 'Feishu app settings, explicit zero fallback and global live eviction survive save');
+  await receiveType.selectOption('open_id');
+  await receiveID.fill(feishuChat);
+  const beforeMismatch = await page.evaluate(() => window.mock.requests.filter((r) => r.type === 'config.save').length);
+  await ui.locator('#save-rules').click();
+  await ui.locator('#action-message.error').waitFor();
+  assert(await page.evaluate(() => window.mock.requests.filter((r) => r.type === 'config.save').length) === beforeMismatch &&
+    (await saved()).feishu_receive_id_type === 'chat_id', 'a group ID cannot be saved as an individual Feishu recipient');
+  await receiveID.fill(feishuUser);
+  await save(() => ui.locator('#save-rules').click());
+  assert((await saved()).feishu_receive_id_type === 'open_id' && (await saved()).feishu_receive_id === feishuUser,
+    'Feishu can switch to a personal open ID');
   await ui.locator('#platform-select').selectOption('anthropic');
   assert(await ui.locator('#platform-fallback-limit').inputValue() === '2', 'another platform retains its default fallback allowance');
   await ui.locator('#platform-select').selectOption('openai');
   const previewToggle = ui.locator('#preview-toggle');
   await save(() => previewToggle.click());
+  const previewConfig = await saved();
+  assert(previewConfig.feishu_app_id === feishuApp && previewConfig.feishu_app_secret === feishuSecret &&
+    previewConfig.feishu_receive_id_type === 'open_id' && previewConfig.feishu_receive_id === feishuUser &&
+    previewConfig.feishu_cooldown_seconds === 360, 'an unrelated configuration save preserves Feishu app and recipient settings');
   assert((await saved()).preview_mode && !(await saved()).automation_enabled && await ui.locator('#automation-toggle').isDisabled(),
     'starting the preview saves only preview mode and locks live automation');
   await page.evaluate(() => {
@@ -1227,18 +1266,117 @@
   await save(() => previewToggle.click());
   assert(!(await saved()).preview_mode && await ui.locator('#preview-panel').isHidden(), 'stopping the preview hides its simulation output');
   await save(() => ui.locator('#automation-toggle').click());
-  await page.evaluate(() => {
+  await page.evaluate((secret) => {
     Object.assign(window.mock.snapshot, { mode: 'automatic', overall_state: 'anomaly_detected', sampling_active: true, polling: false,
-      sampling_since: new Date(Date.now() + 1000).toISOString(), feishu_delivery: { state: 'sent', time: new Date().toISOString(), message: '飞书通知已送达' } });
+      sampling_since: new Date(Date.now() + 1000).toISOString(), feishu_delivery: { state: 'sent', time: new Date().toISOString(), message: '飞书通知已送达 ' + secret } });
     Object.assign(window.mock.snapshot.accounts[0], { state: 'collection_wait', sample_state: 'timeout', fallback_limit: 0 });
-  });
+  }, feishuSecret);
   await poll();
   await monitorButton('2081').getByText('采集未完成 · 可调用').waitFor();
   assert((await ui.locator('#runtime-feishu-delivery').innerText()).includes('飞书通知已送达') &&
     await ui.locator('#overview-state').innerText() === '检测到异常', 'delivery and confirmed fallback state remain visible during partial collection');
+  assert(!(await ui.locator('body').innerText()).includes(feishuSecret), 'the Feishu app secret is redacted even if echoed in delivery status');
+  checks.push('Feishu app group and personal recipients, mismatched ID rejection, saved settings and secret redaction');
   await save(() => ui.locator('#automation-toggle').click());
   checks.push('read-only preview presentation, Feishu delivery, explicit zero fallback and retained scheduling on timeout');
+  const savedURL = (await saved()).admin_url;
+  await ui.locator('#admin-url').fill('https://unsaved.example.test');
+  const beforeOpening = await page.evaluate(() => window.mock.requests.filter((r) => ['config.test', 'config.save'].includes(r.type)).length);
+  await ui.locator('#open-account-request').click();
+  await ui.locator('#account-request-dialog #runtime-account-request').waitFor();
+  const requestAccount = ui.locator('#request-account-select');
+  await requestAccount.selectOption('2081');
+  assert(await ui.locator('#runtime-detail-dialog').isHidden() &&
+    await page.evaluate(() => window.mock.requests.filter((r) => ['config.test', 'config.save'].includes(r.type)).length) === beforeOpening,
+    'opening the standalone request picker neither collects data nor submits a model request');
+  await ui.locator('#runtime-account-request-model').fill('gpt-test');
+  await ui.locator('#runtime-account-request-prompt').fill('create a pelican');
+  await save(() => ui.locator('#runtime-account-request-send').click());
+  const requestConfig = await page.evaluate(() => window.mock.requests.filter((r) => r.type === 'config.save').at(-1).config);
+  assert(requestConfig.account_request?.account_id === 2081 && requestConfig.account_request?.model === 'gpt-test' &&
+    requestConfig.account_request?.prompt === 'create a pelican' &&
+    requestConfig.account_request?.token && requestConfig.admin_url === savedURL && !(await saved()).account_request.prompt,
+    'account request uses saved settings without persisting a prompt or edited URL');
+  assert(await ui.locator('#runtime-account-request-send').isDisabled(), 'repeated sends are locked while the model is running');
+  await ui.locator('#close-account-request').click();
+  await monitorButton('2081').click();
+  assert(await ui.locator('#runtime-detail-dialog #runtime-account-request-send').isDisabled(), 'both entry points share in-flight request state');
+  await page.evaluate((token) => {
+    window.mock.snapshot.account_request = { token, account_id: 2081, state: 'done', model: 'gpt-test',
+      html: '<!doctype html><html><body><svg id="pelican-preview"></svg></body></html>' };
+  }, requestConfig.account_request.token);
+  await poll();
+  await ui.locator('#runtime-account-request-preview').waitFor();
+  assert(await ui.locator('#runtime-account-request-state').innerText() === '已完成' &&
+    (await ui.locator('#runtime-account-request-preview').getAttribute('srcdoc')).includes('pelican-preview'),
+    'completed account request renders an isolated HTML preview');
+  const previewFrame = ui.frameLocator('#runtime-account-request-preview');
+  await previewFrame.locator('#pelican-preview').waitFor({ state: 'attached' });
+  await previewFrame.locator('#pelican-preview').evaluate((node) => node.setAttribute('data-kept', 'yes'));
+  await poll();
+  assert(await previewFrame.locator('#pelican-preview').getAttribute('data-kept') === 'yes',
+    'unchanged response does not reload the preview on every poll');
+  await ui.locator('[data-close-runtime]').last().click();
+  await ui.locator('#open-account-request').click();
+  await ui.locator('#account-request-dialog #runtime-account-request-preview').waitFor();
+  assert(await requestAccount.inputValue() === '2081', 'the standalone dialog reopens on the account with the last result');
+  await requestAccount.selectOption('');
+  assert(await ui.locator('#runtime-account-request-preview').isHidden() && await ui.locator('#runtime-account-request-send').isDisabled(),
+    'clearing the account hides its preview and prevents sending');
+  await ui.locator('#close-account-request').click();
+  checks.push('standalone request picker, shared submission state and isolated HTML preview');
+  await ui.locator('#open-account-request').click();
+  await requestAccount.selectOption('2081');
+  const requestPrompt = ui.locator('#runtime-account-request-prompt');
+  const requestSend = ui.locator('#runtime-account-request-send');
+  const sampleCount = ui.locator('#dubias-samples');
+  const dubiasResult = ui.locator('#dubias-result');
+  assert(await requestPrompt.isVisible() && await sampleCount.isHidden(), 'ordinary prompts are the default request mode');
+  await requestPrompt.fill('private draft must not be sent with a fingerprint');
+  await ui.locator('#request-mode-dubias').click();
+  assert(await requestPrompt.isHidden() && await ui.locator('#runtime-account-request-preview').isHidden() &&
+    await sampleCount.inputValue() === '1', 'fingerprinting starts with a single sample and hides the custom prompt and HTML preview');
+  await ui.locator('#runtime-account-request-model').fill('gpt-test');
+  let lastToken = requestConfig.account_request.token;
+  for (const samples of [1, 3]) {
+    if (samples === 3) await sampleCount.selectOption('3');
+    await save(() => requestSend.click());
+    const command = await page.evaluate(() => window.mock.requests.filter((r) => r.type === 'config.save').at(-1).config.account_request);
+    const stored = (await saved()).account_request;
+    assert(command.mode === 'dubias' && command.samples === samples && command.model === 'gpt-test' &&
+      command.account_id === 2081 && command.token && command.token !== lastToken && !('prompt' in command) &&
+      stored.token === command.token && Object.keys(stored).length === 1,
+      'a fingerprint sends only the selected account, model, sample count, mode and fresh token and stores only the token');
+    lastToken = command.token;
+    assert(await requestSend.isDisabled() && await dubiasResult.isHidden(), 'a running fingerprint locks sending and hides older results');
+    if (samples === 3) {
+      await page.evaluate(() => { window.mock.snapshot.account_request.completed = 1; });
+      await poll();
+      await ui.locator('#runtime-account-request-state').getByText(/1\s*\/\s*3/).waitFor();
+    }
+    await page.evaluate(() => {
+      const current = window.mock.snapshot.account_request;
+      Object.assign(current, { state: 'done', completed: current.samples, fingerprint: {
+        matches: [{ model: 'fixture-alpha', score: 0.835 }, { model: 'fixture-beta', score: 0.72 }],
+        ...(current.samples === 3 ? { confidence: 0.81 } : {}), bank_version: 'fixture-v1',
+      } });
+    });
+    await poll();
+    await dubiasResult.waitFor();
+    assert(/fixture-alpha[\s\S]*fixture-beta/.test(await ui.locator('#dubias-matches').innerText()) &&
+      /81(?:\.0+)?\s*%/.test(await dubiasResult.innerText()) === (samples === 3) && !await requestSend.isDisabled(),
+      'fingerprint results preserve match order and show confidence only for a full three-sample result');
+  }
+  await ui.locator('#close-account-request').click();
+  await ui.locator('#open-account-request').click();
+  await dubiasResult.waitFor();
+  assert(await requestAccount.inputValue() === '2081' && await sampleCount.isVisible(), 'reopening restores the latest fingerprint and account');
+  await ui.locator('#request-mode-custom').click();
+  assert(await dubiasResult.isHidden() && await requestPrompt.isVisible(), 'custom mode hides the fingerprint report');
+  await ui.locator('#close-account-request').click();
+  checks.push('Dubias single and three-sample requests, prompt isolation, progress, confidence and report restoration');
   await ui.locator('#view-rules').scrollIntoViewIfNeeded();
+  assert(errors.length === 0, errors.join('; '));
   checks.push('responsive layout and no JS errors');
   return { passed: checks };
 })

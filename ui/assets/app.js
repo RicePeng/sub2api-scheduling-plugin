@@ -63,8 +63,10 @@
   let countdownTimer = null;
   let detailAccountId = null;
   let monitoringMetrics = null;
-  let monitoringTimeline = [];
-  let configAudit = [];
+  let monitoringTimeline = null;
+  let configAudit = null;
+  let renderedHistory = null;
+  let renderedPreviewActions = null;
   let eventFilters = { account: '', category: '', keyword: '' };
   let configLoaded = false;
   let runtimeReady = false;
@@ -85,13 +87,19 @@
   let accountEventPage = 1;
   const accountEventPageSize = 10;
   const accountEventLimit = 30;
+  let savedBridgeConfig = null;
+  let runtimeAccountRequest = null;
+  let requestMode = '';
+  let requestValidation = '';
+  let submittingRequest = null;
   const pending = new Map();
   const secrets = new Set();
   const token = new URLSearchParams(window.location.hash.slice(1)).get('bridge_token') || '';
   const available = token !== '' && window.parent !== window;
   const defaults = { admin_url: '', admin_api_key: '', account_ids: [], poll_seconds: 60, window_minutes: 15,
     preview_mode: false, account_collection_seconds: 20, cycle_collection_seconds: 90,
-    feishu_notify_enabled: false, feishu_webhook: '', feishu_secret: '', feishu_cooldown_seconds: 300,
+    feishu_notify_enabled: false, feishu_app_id: '', feishu_app_secret: '', feishu_cooldown_seconds: 300,
+    feishu_receive_id_type: 'chat_id', feishu_receive_id: '', feishu_webhook_secret: '', feishu_secret: '',
     timeout_seconds: 15, upstream_rates_enabled: true, automation_enabled: false, executor_hostname: '',
     account_settings: [], group_priorities: { ...groupPriorityDefaults },
     group_rules: Object.fromEntries(groups.map((group) => [group.id, defaultRule(group.id)])), platform_group_priorities: {},
@@ -100,13 +108,14 @@
   const savedQualityGrades = (platform = activePlatform) => savedConfig?.platform_quality_grades?.[platform] || savedConfig?.rule.quality_grades || defaultQualityGrades;
   const ruleSettings = {
     'account-collection-seconds': 'account_collection_seconds', 'cycle-collection-seconds': 'cycle_collection_seconds',
-    'feishu-notify-enabled': 'feishu_notify_enabled', 'feishu-webhook': 'feishu_webhook',
-    'feishu-secret': 'feishu_secret', 'feishu-cooldown-seconds': 'feishu_cooldown_seconds',
+    'feishu-notify-enabled': 'feishu_notify_enabled', 'feishu-app-id': 'feishu_app_id',
+    'feishu-app-secret': 'feishu_app_secret', 'feishu-receive-id-type': 'feishu_receive_id_type',
+    'feishu-receive-id': 'feishu_receive_id', 'feishu-cooldown-seconds': 'feishu_cooldown_seconds',
   };
   const cachePercent = (ratio) => Number((ratio * 100).toPrecision(15));
   const msToSeconds = (value) => Number.isFinite(Number(value)) ? Number((Number(value) / 1000).toFixed(3)) : 0;
   const secondsToMs = (value) => Math.round(Number(value) * 1000);
-  const setText = (id, value) => { const element = $(id); if (element) element.textContent = value; };
+  const setText = (id, value) => { const element = $(id); if (element && element.textContent !== String(value)) element.textContent = value; };
   const sectionNav = document.querySelector('.section-nav');
   const sectionNavLinks = [...document.querySelectorAll('.section-nav a')];
   // CSS places the monitor view before the management view. Active-section
@@ -436,11 +445,15 @@
     const monitoredGroups = groups
       .map((group, index) => ({ group, rank: index, members: groupAccounts(group.id) }))
       .filter(({ members }) => members.length > 0);
-    for (const id of expandedMonitorAccounts) {
-      const account = monitoredGroups.flatMap(({ members }) => members).find((item) => item.id === id);
-      if (!collecting || !account || monitorWindowHistory(account).length < 2) expandedMonitorAccounts.delete(id);
+    const visible = monitoredGroups.flatMap(({ members }) => members);
+    if (expandedMonitorAccounts.size) {
+      const byID = new Map(visible.map((account) => [account.id, account]));
+      for (const id of expandedMonitorAccounts) {
+        const account = byID.get(id);
+        if (!collecting || !account || monitorWindowHistory(account).length < 2) expandedMonitorAccounts.delete(id);
+      }
     }
-    renderAccountOverview(monitoredGroups.flatMap(({ members }) => members));
+    renderAccountOverview(visible);
     renderRouteOrder(monitoredGroups.filter(({ group }) => group.callable !== false));
     $('monitor-empty').hidden = monitoredGroups.length > 0;
     $('monitor-group-list').replaceChildren(...monitoredGroups.map(({ group, members }) => {
@@ -1019,6 +1032,8 @@
   function showRuntimeDetails(account) {
     detailAccountId = account.id;
     accountEventPage = 1;
+    if ($('account-request-slot').firstElementChild) $('runtime-diagnostics').before($('runtime-account-request'));
+    resetRequestFields();
     renderRuntimeDetails(account);
     $('runtime-detail-dialog').showModal();
   }
@@ -1070,6 +1085,8 @@
     status.textContent = state.label;
     status.className = `runtime-detail-status ${state.key}`;
     renderAccountEvents(account);
+    $('runtime-account-request').hidden = false;
+    renderAccountRequest();
     const group = groupFor(account.group);
     const configuredPriority = groupPriority(account.group, account.platform);
     const fallback = fallbackStatusText(account);
@@ -1139,6 +1156,170 @@
     $('runtime-detail-error-requests').title = runtime?.usageErrors ? '仅统计宿主已返回的用量记录，不含未记入用量的请求；502 包含在 5xx 内。' : '';
     updateDetailRetry(account);
     renderRetryTimeline(runtime);
+  }
+
+  function resetRequestFields() {
+    const current = submittingRequest || runtimeAccountRequest;
+    const previous = String(current?.account_id) === requestAccountID() ? current : null;
+    requestValidation = '';
+    requestMode = previous?.mode === 'dubias' ? 'dubias' : '';
+    setField('dubias-samples', ['submitting', 'running'].includes(previous?.state) && previous.samples === 3 ? 3 : 1);
+    setField('runtime-account-request-model', previous?.model || '');
+    setField('runtime-account-request-prompt', '');
+  }
+
+  function requestAccountID() {
+    return $('account-request-dialog').open ? $('request-account-select').value : detailAccountId;
+  }
+
+  function updateRequestAccounts(opening = false) {
+    const select = $('request-account-select');
+    const saved = new Set(savedConfig?.account_ids?.map(String));
+    const choices = accounts.filter((account) => saved.has(account.id) && account.type === 'apikey');
+    const labels = choices.map((account) => `${account.name} · #${account.id} · ${platformNames[account.platform] || account.platform}`);
+    if (!opening && select.options.length === choices.length + 1 &&
+        choices.every((account, i) => select.options[i + 1].value === account.id && select.options[i + 1].text === labels[i])) return;
+    const previous = opening ? String((submittingRequest || runtimeAccountRequest)?.account_id || '') : select.value;
+    const hint = choices.length ? '选择要发送请求的账号' : '暂无可用的 API Key 账号';
+    select.replaceChildren(new Option(hint, ''), ...choices.map((account, i) => new Option(labels[i], account.id)));
+    select.disabled = !choices.length;
+    // Never switch the target of an existing draft as a side effect of polling.
+    if (choices.some((account) => account.id === previous)) select.value = previous;
+    else if (opening && choices.length === 1) select.value = choices[0].id;
+  }
+
+  function openAccountRequest() {
+    // Both entry points share the same form, pending command and sandboxed preview.
+    const form = $('runtime-account-request');
+    $('account-request-slot').append(form);
+    form.hidden = false;
+    updateRequestAccounts(true);
+    $('account-request-dialog').showModal();
+    resetRequestFields();
+    renderAccountRequest();
+  }
+
+  function renderFingerprint(result) {
+    const panel = $('dubias-result');
+    const report = result?.state === 'done' && result.fingerprint;
+    if (!report?.matches?.length) {
+      panel.hidden = true;
+      delete panel.dataset.token;
+      $('dubias-matches').replaceChildren();
+      return;
+    }
+    if (!panel.hidden && panel.dataset.token === result.token) return;
+    panel.dataset.token = result.token;
+    const full = result.samples === 3 && result.completed === 3;
+    const confidence = full && Number.isFinite(report.confidence) ? report.confidence : null;
+    setText('dubias-summary', full ? '上次完整检测 · 候选排名' : '上次快速检测 · 初步排名');
+    if (confidence !== null) {
+      const percent = confidence > 0.999 ? '>99.9%' : `${(confidence * 100).toFixed(1)}%`;
+      setText('dubias-confidence', `首位库内置信度 ${percent}`);
+    } else {
+      setText('dubias-confidence', full ? '本轮无校准置信度' : '单次检测不提供置信度');
+    }
+    const date = safeText(report.bank_version, '').split('T')[0];
+    setText('dubias-source', `请求模型 ${safeText(result.model)} · ${result.completed} 份有效样本 · 指纹库 ${date}`);
+    $('dubias-matches').replaceChildren(...report.matches.map((match) => {
+      const row = document.createElement('li');
+      const name = document.createElement('span');
+      const score = document.createElement('span');
+      name.textContent = safeText(match.model);
+      score.textContent = Number.isFinite(match.score) ? match.score.toFixed(3) : '—';
+      row.append(name, score);
+      return row;
+    }));
+    panel.hidden = false;
+  }
+
+  function renderAccountRequest() {
+    const current = submittingRequest || runtimeAccountRequest;
+    const accountID = requestAccountID();
+    const dubias = requestMode === 'dubias';
+    const result = current && String(current.account_id) === accountID && (current.mode || '') === requestMode ? current : null;
+    const running = ['submitting', 'running'].includes(current?.state);
+    const labels = { submitting: '提交中…', running: '请求中…', done: '已完成', failed: dubias ? '检测失败' : '请求失败' };
+    if (dubias && result?.state === 'running') labels.running = `检测中 · 已完成 ${result.completed || 0}/${result.samples}`;
+    setText('runtime-account-request-state', result ? labels[result.state] : running ? '已有请求执行中' : '未发送');
+    $('request-mode-custom').setAttribute('aria-pressed', String(!dubias));
+    $('request-mode-dubias').setAttribute('aria-pressed', String(dubias));
+    $('custom-request-options').hidden = dubias;
+    $('dubias-options').hidden = !dubias;
+    $('dubias-samples').disabled = running;
+    $('runtime-account-request-model').disabled = running;
+    $('runtime-account-request-model').placeholder = dubias ? '留空使用该账号首个可用文本模型' : '留空使用该账号首个可用模型';
+    const button = $('runtime-account-request-send');
+    const account = accounts.find((item) => item.id === accountID);
+    const unavailable = !runtimeReady ? '请先启动插件并等待运行状态就绪。'
+      : !savedBridgeConfig?.admin_url ? '请先在「管理连接与运行状态」中保存管理连接。'
+      : accountID && account?.type !== 'apikey' ? '请等待宿主确认该账号为 API Key 账号。'
+      : dubias && accountID && account?.platform !== 'openai' ? 'Dubias 指纹仅支持 OpenAI Chat Completions 文本账号。'
+      : !accountID && $('request-account-select').disabled ? '请在「账号管理」添加 API Key 账号，等宿主识别后再试。' : '';
+    button.disabled = busy || running || !accountID || Boolean(unavailable);
+    const times = $('dubias-samples').value === '3' ? '最多 3 次' : '1 次';
+    setText('runtime-account-request-send', running ? '请求中…' : dubias ? `开始检测 · ${times}` : '发送请求');
+    button.title = unavailable || (!accountID ? '请先选择账号' : '');
+    const error = requestValidation || safeText(result?.error, '') || unavailable;
+    $('runtime-account-request-error').hidden = !error;
+    setText('runtime-account-request-error', error);
+    renderFingerprint(dubias ? result : null);
+    const preview = $('runtime-account-request-preview');
+    if (!dubias && result?.state === 'done' && result.html) {
+      if (preview.dataset.token !== result.token) {
+        preview.srcdoc = result.html;
+        preview.dataset.token = result.token;
+      }
+      preview.hidden = false;
+    } else if (preview.hasAttribute('srcdoc')) {
+      preview.hidden = true;
+      preview.removeAttribute('srcdoc');
+      delete preview.dataset.token;
+    }
+  }
+
+  async function sendAccountRequest() {
+    const accountID = requestAccountID();
+    if (!accountID || $('runtime-account-request-send').disabled || busy) return;
+    const dubias = requestMode === 'dubias';
+    const prompt = dubias ? '' : $('runtime-account-request-prompt').value.trim();
+    if (!dubias && !prompt) {
+      requestValidation = '请填写自定义提示词。';
+      renderAccountRequest();
+      $('runtime-account-request-prompt').focus();
+      return;
+    }
+    requestValidation = '';
+    const draft = {
+      account_id: Number(accountID),
+      model: $('runtime-account-request-model').value.trim(),
+      token: crypto.getRandomValues(new Uint32Array(4)).join('-'),
+      ...(dubias ? { mode: 'dubias', samples: Number($('dubias-samples').value) } : { prompt }),
+    };
+    submittingRequest = { account_id: draft.account_id, token: draft.token, model: draft.model,
+      mode: draft.mode, samples: draft.samples, state: 'submitting' };
+    const previousToken = runtimeAccountRequest?.previousToken ?? runtimeAccountRequest?.token;
+    busy = true;
+    renderAccountRequest();
+    try {
+      // Never include unsaved connection fields or rule drafts in a one-shot command.
+      await request('config.save', { config: { ...savedBridgeConfig, account_request: draft } });
+      if (runtimeAccountRequest?.token !== draft.token) {
+        runtimeAccountRequest = { ...submittingRequest, previousToken, state: 'running' };
+      }
+    } catch (error) {
+      if (runtimeAccountRequest?.token !== draft.token) {
+        runtimeAccountRequest = { ...submittingRequest, previousToken, state: 'failed', error: error.message || '请求提交失败。' };
+      }
+    } finally {
+      // Discard a status read that began before the save finished.
+      if (statusBusy) samplingRevision++;
+      submittingRequest = null;
+      busy = false;
+      updateAddAccountControls();
+      if ($('runtime-detail-dialog').open || $('account-request-dialog').open) renderAccountRequest();
+      refreshStatus();
+    }
   }
 
   function renderRetryTimeline(runtime) {
@@ -1544,6 +1725,10 @@
     renderMonitorGroups();
     renderFlowSteps();
     setText('runtime-platform', platformNames[activePlatform] || activePlatform);
+    if ($('account-request-dialog').open) {
+      updateRequestAccounts();
+      renderAccountRequest();
+    }
     if ($('runtime-detail-dialog').open) {
       const account = accounts.find((item) => item.id === detailAccountId);
       if (account) renderRuntimeDetails(account);
@@ -1620,6 +1805,8 @@
 
   function renderMonitoringTrend(history) {
     const points = Array.isArray(history) ? history : [];
+    if (sameData(renderedHistory, points)) return;
+    renderedHistory = points;
     $('monitoring-trend-empty').hidden = points.length > 0;
     if (!points.length) {
       $('monitoring-trend-list').replaceChildren();
@@ -1685,7 +1872,9 @@
   }
 
   function renderTimeline(timeline) {
-    monitoringTimeline = Array.isArray(timeline) ? timeline : [];
+    const entries = Array.isArray(timeline) ? timeline : [];
+    if (sameData(monitoringTimeline, entries)) return;
+    monitoringTimeline = entries;
     $('monitoring-timeline-count').textContent = `${monitoringTimeline.length} 条`;
     $('monitoring-timeline-empty').hidden = monitoringTimeline.length > 0;
     $('monitoring-timeline-list').replaceChildren(...monitoringTimeline.map((item) => {
@@ -1701,7 +1890,9 @@
   }
 
   function renderConfigAudit(entries) {
-    configAudit = Array.isArray(entries) ? entries : [];
+    const audit = Array.isArray(entries) ? entries : [];
+    if (sameData(configAudit, audit)) return;
+    configAudit = audit;
     $('audit-empty').hidden = configAudit.length > 0;
     $('audit-list').replaceChildren(...configAudit.map((entry) => {
       const section = document.createElement('article');
@@ -1769,7 +1960,7 @@
     $('runtime-automation-state').textContent = automationEnabled ? '已启用' : '未启用';
     $('new-account-id').disabled = accountConfigDisabled;
     $('add-account-button').disabled = accountConfigDisabled;
-    for (const control of document.querySelectorAll('#view-rules input, #save-rules, #reset-rules, #sort-direction, #delete-account-confirm')) control.disabled = settingsDisabled;
+    for (const control of document.querySelectorAll('#view-rules input, #feishu-receive-id-type, #save-rules, #reset-rules, #sort-direction, #delete-account-confirm')) control.disabled = settingsDisabled;
     for (const control of document.querySelectorAll('#edit-group, #edit-fallback, input[name="rate_mode"], #edit-fixed-rate, #edit-save-button, .row-edit')) control.disabled = accountConfigDisabled;
     for (const control of document.querySelectorAll('.row-remove')) control.disabled = settingsDisabled;
     for (const control of document.querySelectorAll('#view-connection input, #save-config, #test-connection')) control.disabled = settingsDisabled;
@@ -1884,6 +2075,10 @@
       config[key] = Array.isArray(config[key]) ? (Array.isArray(value[key]) ? value[key].slice() : []) : value[key];
     }
     config.upstream_rates_enabled = true;
+    if (!config.feishu_receive_id_type) config.feishu_receive_id_type = 'chat_id';
+    if (config.feishu_webhook_secret && !config.feishu_app_id && !config.feishu_app_secret && !config.feishu_receive_id) {
+      config.feishu_notify_enabled = false;
+    }
     if (isObject(value.rule)) Object.assign(config.rule, value.rule);
     const { quality_grades: gradeOverrides, ...baseRule } = config.rule;
     config.group_priorities = { ...defaults.group_priorities, ...(isObject(value.group_priorities) ? value.group_priorities : {}), temporary: 99 };
@@ -1915,7 +2110,25 @@
       reason: '', availability: '', syncError: '', schedulable: null, priority: null };
   }
   function applyConfig(value) {
-    const config = normalizeConfig(value);
+    savedBridgeConfig = copy(value || {});
+    delete savedBridgeConfig.account_request;
+    // The host masks secret-named fields in its audit log. Do not send an
+    // existing webhook back under the older, unmasked field name.
+    if (savedBridgeConfig.feishu_webhook) {
+      savedBridgeConfig.feishu_webhook_secret = savedBridgeConfig.feishu_webhook;
+      delete savedBridgeConfig.feishu_webhook;
+    }
+    const config = normalizeConfig(savedBridgeConfig);
+    if (savedConfig && (savedConfig.admin_url !== config.admin_url || savedConfig.admin_api_key !== config.admin_api_key ||
+        savedConfig.executor_hostname !== config.executor_hostname)) {
+      // A numeric account ID on a new host can refer to a different account.
+      samplingRevision++;
+      accounts = [];
+      runtimeAccountRequest = null;
+      if ($('account-request-dialog').open) $('account-request-dialog').close();
+      if ($('runtime-detail-dialog').open) $('runtime-detail-dialog').close();
+    }
+    if (runtimeAccountRequest && !config.account_ids.map(String).includes(String(runtimeAccountRequest.account_id))) runtimeAccountRequest = null;
     if (savedConfig?.automation_enabled !== config.automation_enabled || savedConfig?.preview_mode !== config.preview_mode) {
       resetSessionPending = configLoaded && (config.automation_enabled || config.preview_mode);
       samplingRevision++;
@@ -1926,8 +2139,10 @@
       renderPreview(null);
     }
     savedConfig = copy(config);
-    for (const secret of [config.admin_api_key, config.feishu_webhook, config.feishu_secret]) if (secret) secrets.add(secret);
+    rememberConfigSecrets(config);
     for (const [id, key] of Object.entries(ruleSettings)) setField(id, config[key]);
+    $('feishu-migration-note').hidden = !config.feishu_webhook_secret && !config.feishu_secret;
+    updateFeishuReceiver();
     renderEventAccountFilter();
     setField('admin-url', config.admin_url);
     setField('admin-api-key', config.admin_api_key);
@@ -1984,6 +2199,19 @@
     $('connection-message').textContent = config.admin_url ? '连接配置已加载。' : '尚未配置管理连接。';
     updateAutomationGate();
   }
+  function rememberConfigSecrets(config) {
+    for (const secret of [config.admin_api_key, config.feishu_app_secret, config.feishu_webhook_secret, config.feishu_secret]) {
+      if (secret) secrets.add(secret);
+    }
+  }
+
+  function updateFeishuReceiver() {
+    const group = $('feishu-receive-id-type').value === 'chat_id';
+    $('feishu-receive-id').placeholder = group ? 'oc_…' : 'ou_…';
+    setText('feishu-receive-hint', group ? '请先将应用机器人加入目标群聊，再填写以 oc_ 开头的群 ID。'
+      : '请填写此应用下以 ou_ 开头的个人 Open ID。接收人须在应用可用范围内。');
+  }
+
   function readConfig(rulePlatform = null) {
     if (rulePlatform !== null) capturePlatformRules();
     const config = savedConfig || defaults;
@@ -1992,7 +2220,8 @@
       const input = $(id);
       if (rulePlatform === null) settings[key] = config[key];
       else if (input.type === 'checkbox') settings[key] = input.checked;
-      else if (input.type === 'password') settings[key] = id === 'feishu-webhook' ? input.value.trim() : input.value;
+      else if (input.type === 'password') settings[key] = input.value;
+      else if (input.type !== 'number') settings[key] = input.value.trim();
       else {
         if (!input.value || !input.checkValidity()) {
           input.reportValidity();
@@ -2002,7 +2231,20 @@
       }
     }
     if (settings.cycle_collection_seconds < settings.account_collection_seconds) throw new Error('整轮采集上限不能小于单账号采集上限。');
-    if (settings.feishu_notify_enabled && !settings.feishu_webhook) throw new Error('请填写飞书机器人 Webhook。');
+    if (settings.feishu_notify_enabled && !(settings.feishu_app_id && settings.feishu_app_secret && settings.feishu_receive_id)) {
+      throw new Error('启用飞书通知前，请填写 App ID、App Secret 和接收 ID。');
+    }
+    if (settings.feishu_app_id && !/^cli_[A-Za-z0-9_-]{1,124}$/.test(settings.feishu_app_id)) throw new Error('飞书 App ID 应以 cli_ 开头。');
+    if (settings.feishu_app_secret && !/^[!-~]{1,256}$/.test(settings.feishu_app_secret)) throw new Error('飞书 App Secret 格式有误，请检查是否含有空格。');
+    const group = settings.feishu_receive_id_type === 'chat_id';
+    const receivePattern = group ? /^oc_[A-Za-z0-9_-]{1,125}$/ : /^ou_[A-Za-z0-9_-]{1,125}$/;
+    if (settings.feishu_receive_id && !receivePattern.test(settings.feishu_receive_id)) {
+      throw new Error(group ? '请填写以 oc_ 开头的飞书群 ID。' : '请填写以 ou_ 开头的飞书个人 Open ID。');
+    }
+    if (!settings.feishu_notify_enabled) {
+      if (config.feishu_webhook_secret) settings.feishu_webhook_secret = config.feishu_webhook_secret;
+      if (config.feishu_secret) settings.feishu_secret = config.feishu_secret;
+    }
     const platformRules = (saved, drafts) => {
       const result = copy(saved || {});
       if (rulePlatform !== null) {
@@ -2050,7 +2292,7 @@
       const config = readConfig(rulePlatform);
       const drafts = [platformGroupRules, platformGroupPriorities, platformQualityGrades, platformFallbackLimits].map(copy);
       if ((config.automation_enabled || config.preview_mode) && (!config.admin_url || !config.admin_api_key || !config.executor_hostname)) throw new Error('请先保存管理连接并等待运行状态就绪。');
-      for (const secret of [config.admin_api_key, config.feishu_webhook, config.feishu_secret]) if (secret) secrets.add(secret);
+      rememberConfigSecrets(config);
       busy = true;
       updateAddAccountControls();
       const response = await request('config.save', { config });
@@ -2144,6 +2386,8 @@
     const actions = ready && Array.isArray(snapshot.preview_actions) ? snapshot.preview_actions : [];
     $('preview-empty').hidden = actions.length > 0;
     setText('preview-empty', ready ? '本轮没有预计变更' : snapshot?.error ? safeText(snapshot.error) : '等待首轮预演');
+    if (sameData(renderedPreviewActions, actions)) return;
+    renderedPreviewActions = actions;
     const labels = { open: '预计开启', close: '预计关闭', recovery: '预计恢复试运行', priority: '预计调整优先级', clear: '预计清理宿主临时异常' };
     $('preview-actions').replaceChildren(...actions.map((action) => {
       const item = document.createElement('li');
@@ -2155,12 +2399,22 @@
       return item;
     }));
   }
-  function renderStatus(result) {
+  function renderStatus(result, fromHealth = false) {
     let snapshot;
     try { snapshot = JSON.parse(result.status_json || '{}'); } catch (_) { throw new Error('运行快照无法解析。'); }
     runtimeHostname = typeof snapshot.hostname === 'string' ? snapshot.hostname : runtimeHostname;
     overallMonitoring = { state: safeText(snapshot.overall_state, 'unknown'), reason: safeText(snapshot.overall_reason, '') };
     runtimeReady = typeof snapshot.version === 'string' && snapshot.version !== '';
+    if (fromHealth) {
+      // A failed save can leave the preceding successful response on the host.
+      // Never present that older response as the result of a fresh command.
+      if (snapshot.account_request && snapshot.account_request.token !== runtimeAccountRequest?.previousToken) {
+        runtimeAccountRequest = snapshot.account_request;
+      } else if (runtimeAccountRequest?.state === 'running' && !submittingRequest) {
+        runtimeAccountRequest = { ...runtimeAccountRequest, state: 'failed', error: '运行节点未返回请求状态，请先核对用量再重试。' };
+      }
+      if ($('runtime-detail-dialog').open || $('account-request-dialog').open) renderAccountRequest();
+    }
     const wasResetPending = resetSessionPending;
     const wasSampling = samplingActive;
     const session = typeof snapshot.sampling_since === 'string' ? snapshot.sampling_since : '';
@@ -2202,14 +2456,16 @@
       ? `${count(collection.duration_ms)} ms · 用量 ${count(collection.usage_pages)} 页${collection.slowest_account_id
         ? ` · 最慢 #${collection.slowest_account_id}（${count(collection.slowest_duration_ms)} ms）` : ''} · 超时 ${count(collection.timeout_accounts)} · 跳过 ${count(collection.skipped_accounts)}` : '—');
     const delivery = snapshot.feishu_delivery;
-    setText('runtime-feishu-delivery', !savedConfig?.feishu_notify_enabled ? '未启用'
+    setText('runtime-feishu-delivery', !$('feishu-migration-note').hidden ? '旧 Webhook 已暂停，请配置应用机器人'
+      : !savedConfig?.feishu_notify_enabled ? '未启用'
       : previewMode ? '预演暂停通知' : delivery
         ? `${safeText(delivery.message)} · ${runtimeTime(Date.parse(delivery.time))}` : '暂无投递');
     $('snapshot-error').hidden = !snapshot.snapshot_error;
     setText('snapshot-error', safeText(snapshot.snapshot_error, ''));
     if (previewMode) renderPreview(samplingActive || snapshot.mode === 'error' ? snapshot : null);
     setText('runtime-automation-state', automationEnabled ? '已启用' : '未启用');
-    if (snapshot.error) showMessage(safeText(snapshot.error), 'error');
+    $('runtime-error').hidden = !snapshot.error;
+    setText('runtime-error', safeText(snapshot.error, ''));
     const eventsChanged = renderEvents(snapshot.events);
     monitoringMetrics = snapshot.metrics && typeof snapshot.metrics === 'object' ? snapshot.metrics : null;
     renderTimeline(snapshot.switch_timeline);
@@ -2218,10 +2474,10 @@
       const oldPlatform = activePlatform;
       renderGroups();
       if (oldPlatform !== activePlatform) renderRuleEditor();
-    } else if (eventsChanged && $('runtime-detail-dialog').open) {
-      renderAccountEvents({ id: detailAccountId });
+    } else {
+      if (eventsChanged && $('runtime-detail-dialog').open) renderAccountEvents({ id: detailAccountId });
+      renderAccountOverview(visibleAccounts());
     }
-    renderAccountOverview(visibleAccounts());
     updateAddAccountControls();
   }
   async function refreshStatus() {
@@ -2230,14 +2486,20 @@
     const revision = samplingRevision;
     try {
       const response = await request('plugin.status');
-      if (revision === samplingRevision) renderStatus(response.result);
+      if (revision === samplingRevision) renderStatus(response.result, true);
     }
-    catch (error) { if (!disposed) $('connection-message').textContent = error.message || '状态读取失败。'; }
+    catch (error) {
+      if (!disposed && revision === samplingRevision) {
+        $('runtime-error').hidden = false;
+        setText('runtime-error', '运行状态未更新，正在显示上次结果。' + safeText(error.message, ''));
+      }
+    }
     finally {
       statusBusy = false;
       if (!disposed) {
         window.clearTimeout(pollTimer);
-        pollTimer = window.setTimeout(refreshStatus, revision === samplingRevision ? 10000 : 0);
+        const delay = runtimeAccountRequest?.state === 'running' ? 2000 : 10000;
+        pollTimer = window.setTimeout(refreshStatus, revision === samplingRevision ? delay : 0);
       }
     }
   }
@@ -2246,15 +2508,15 @@
     if (!button) return;
     const requesting = manualRequestBusy || runtimePolling;
     button.disabled = !available || !configLoaded || !runtimeReady || !monitorEnabled() || busy || requesting || resetSessionPending;
-    button.textContent = requesting && monitorEnabled() ? '请求中…' : '手动请求';
-    button.title = monitorEnabled() ? '立即采集本轮监控数据' : '启用监控后可手动请求采集';
-    let label = '未启用请求';
+    button.textContent = requesting && monitorEnabled() ? '采集中…' : '手动采集';
+    button.title = monitorEnabled() ? '立即采集本轮监控数据' : '启用监控后可手动采集';
+    let label = '未启用采集';
     if (monitorEnabled()) {
-      if (requesting) label = '正在请求…';
+      if (requesting) label = '正在采集…';
       else if (nextPollAt !== null) {
         const seconds = Math.max(0, Math.ceil((nextPollAt - Date.now()) / 1000));
-        label = seconds > 0 ? `下次请求 ${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}` : '等待下一轮请求';
-      } else label = '等待本轮请求';
+        label = seconds > 0 ? `下次采集 ${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}` : '等待下一轮采集';
+      } else label = '等待本轮采集';
     }
     setText('monitor-countdown', label);
   }
@@ -2265,13 +2527,13 @@
     updatePollControls();
     try {
       const response = await request('config.test');
-      if (!response.result?.success) throw new Error(response.result?.message || '手动请求失败。');
+      if (!response.result?.success) throw new Error(response.result?.message || '手动采集失败。');
       if (revision === samplingRevision) {
         if (response.result.status_json) renderStatus(response.result);
         showMessage('已请求立即采集，结果将在本轮完成后更新。', 'success');
         if (!response.result.status_json) await refreshStatus();
       }
-    } catch (error) { if (!disposed) showMessage(error.message || '手动请求失败。', 'error'); }
+    } catch (error) { if (!disposed) showMessage(error.message || '手动采集失败。', 'error'); }
     finally { manualRequestBusy = false; updatePollControls(); }
   }
   function scheduleInitialBridge() {
@@ -2449,7 +2711,46 @@
     if (!await saveConfig(false)) previewMode = previous;
     renderGroups();
   });
+  $('open-account-request').addEventListener('click', openAccountRequest);
+  $('close-account-request').addEventListener('click', () => $('account-request-dialog').close());
+  $('request-account-select').addEventListener('change', () => {
+    requestValidation = '';
+    const current = submittingRequest || runtimeAccountRequest;
+    const selected = current && String(current.account_id) === requestAccountID();
+    setField('runtime-account-request-model', selected ? current.model : '');
+    if (selected && ['submitting', 'running'].includes(current.state)) {
+      requestMode = current.mode || '';
+      setField('dubias-samples', current.samples || 1);
+    }
+    renderAccountRequest();
+  });
+  for (const [id, mode] of [['request-mode-custom', ''], ['request-mode-dubias', 'dubias']]) {
+    $(id).addEventListener('click', () => {
+      requestMode = mode;
+      requestValidation = '';
+      renderAccountRequest();
+    });
+  }
+  $('dubias-samples').addEventListener('change', renderAccountRequest);
+  $('runtime-account-request-prompt').addEventListener('input', () => {
+    if (!requestValidation) return;
+    requestValidation = '';
+    renderAccountRequest();
+  });
+  $('runtime-account-request-send').addEventListener('click', sendAccountRequest);
+  function closeAccountRequest() {
+    if ($('runtime-detail-dialog').open || $('account-request-dialog').open) return;
+    const preview = $('runtime-account-request-preview');
+    preview.hidden = true;
+    preview.removeAttribute('srcdoc');
+    delete preview.dataset.token;
+    renderFingerprint(null);
+    resetRequestFields();
+  }
+  $('runtime-detail-dialog').addEventListener('close', closeAccountRequest);
+  $('account-request-dialog').addEventListener('close', closeAccountRequest);
   $('test-connection').addEventListener('click', () => saveConfig(true));
+  $('feishu-receive-id-type').addEventListener('change', updateFeishuReceiver);
   $('manual-poll').addEventListener('click', requestManualPoll);
   $('save-config').addEventListener('click', () => saveConfig(false));
   $('group-rules-list').addEventListener('input', updateRuleInputs);

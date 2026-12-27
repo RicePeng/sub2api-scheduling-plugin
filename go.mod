@@ -3,7 +3,9 @@ module sub2api.local/cache-manager
 go 1.25.0
 
 require (
+	github.com/Ikaleio/dubias/sdk/go v0.4.0
 	github.com/hashicorp/go-plugin v1.6.3
+	github.com/klauspost/compress v1.18.4
 	google.golang.org/grpc v1.75.1
 	google.golang.org/protobuf v1.36.8
 )

@@ -42,17 +42,19 @@ go run ./cmd/packager keygen \
 & $go run ./cmd/packager build `
   -private-key (Join-Path $keys "publisher.pem") `
   -key-id local-cache-rate-manager-v1 `
-  -version 0.1.6 -host-version 0.2.23 `
+  -version 0.1.7-dev -host-version 0.2.23 `
   -targets linux/amd64,linux/arm64,windows/amd64 `
-  -out dist/sub2api-scheduling-plugin-0.1.6.s2plugin `
+  -out dist/sub2api-scheduling-plugin-0.1.7-dev.s2plugin `
   -go $go
 ```
 
 默认交叉编译三个目标。Unix 运行时带执行权限，Windows 运行时以 `.exe` 结尾。所有 `ui/` 常规文件均被收集并声明 SHA-256，符号链接和设备文件被拒绝；请先检查 `ui/` 内没有草稿、凭据或其他不应发布的文件。构建临时目录位于系统临时目录，退出时删除。`-mod=readonly` 不修改 `go.mod` 或 `go.sum`，首次构建仍可能需要下载依赖。
 
+Dubias 的两个参考文件位于 `internal/fingerprint/data/`，随每个运行时嵌入，无需在宿主安装 SDK 或下载参考库。当前使用 [lmfpd-data 0.0.1798362275455](https://www.npmjs.com/package/lmfpd-data/v/0.0.1798362275455) 的 `bundle.json`，并按清单顺序拼接 `shared_detector.bin` 的压缩分片为 `shared_detector.bin.zst`。更新时需同时替换这两个文件并验证离线评分。首次检测需要可写的临时目录，加载后清理。第三方许可见 [ui/THIRD_PARTY_NOTICES.txt](ui/THIRD_PARTY_NOTICES.txt)。
+
 产物包括：
 
-- `dist/sub2api-scheduling-plugin-0.1.6.s2plugin`：ZIP 根目录只有清单和签名，另含 `runtimes/` 与 `ui/` 的已声明文件；不会复制私钥或源码。
+- `dist/sub2api-scheduling-plugin-0.1.7-dev.s2plugin`：ZIP 根目录只有清单和签名，另含 `runtimes/` 与 `ui/` 的已声明文件；不会复制私钥或源码。
 - `dist/trusted-publisher.yaml`：只含发行公钥的宿主配置片段，可以交给部署者审核。它在包外，未作为运行时文件打包。
 
 输出文件通过临时文件提交；同名构建产物会被替换，请为需要保留的历史版本选择不同的 `-out`。`manifest.json` 的原始字节由 Ed25519 签名，不应在签名之后修改或重新排版。清单和签名不列入 `manifest.files`，其余每个条目必须有且只有一个哈希声明。

@@ -64,30 +64,37 @@ func (p *previewAPI) Account(ctx context.Context, id int64) (adminapi.Account, e
 		return a, nil
 	}
 	a, err := p.API.Account(ctx, id)
-	if err == nil {
-		p.original[id] = a
-		previous, known := p.session.actual[id]
-		projected := p.session.projected[id]
-		if known && a.Platform == previous.Platform && a.Type == previous.Type {
-			if a.Priority == previous.Priority {
-				a.Priority = projected.Priority
-			}
-			if a.Schedulable == previous.Schedulable && a.Status == previous.Status {
-				a.Schedulable = projected.Schedulable
-			}
-			if sameExpiry(a.RateLimitResetAt, previous.RateLimitResetAt) {
-				a.RateLimitResetAt = projected.RateLimitResetAt
-			}
-			if sameExpiry(a.OverloadUntil, previous.OverloadUntil) {
-				a.OverloadUntil = projected.OverloadUntil
-			}
-			if sameExpiry(a.TempUnschedulableUntil, previous.TempUnschedulableUntil) {
-				a.TempUnschedulableUntil = projected.TempUnschedulableUntil
-			}
-		}
-		p.accounts[id] = a
+	if err != nil {
+		return a, err
 	}
-	return a, err
+	return p.project(a), nil
+}
+
+// Projection is applied serially, after parallel host reads have completed.
+func (p *previewAPI) project(a adminapi.Account) adminapi.Account {
+	id := a.ID
+	p.original[id] = a
+	previous, known := p.session.actual[id]
+	projected := p.session.projected[id]
+	if known && a.Platform == previous.Platform && a.Type == previous.Type {
+		if a.Priority == previous.Priority {
+			a.Priority = projected.Priority
+		}
+		if a.Schedulable == previous.Schedulable && a.Status == previous.Status {
+			a.Schedulable = projected.Schedulable
+		}
+		if sameExpiry(a.RateLimitResetAt, previous.RateLimitResetAt) {
+			a.RateLimitResetAt = projected.RateLimitResetAt
+		}
+		if sameExpiry(a.OverloadUntil, previous.OverloadUntil) {
+			a.OverloadUntil = projected.OverloadUntil
+		}
+		if sameExpiry(a.TempUnschedulableUntil, previous.TempUnschedulableUntil) {
+			a.TempUnschedulableUntil = projected.TempUnschedulableUntil
+		}
+	}
+	p.accounts[id] = a
+	return a
 }
 
 func (p *previewAPI) change(ctx context.Context, id int64, action, value string, apply func(*adminapi.Account)) error {

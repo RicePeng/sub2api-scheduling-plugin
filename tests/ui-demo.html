@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>插件界面预览</title><link rel="icon" href="data:,"><style>body{margin:0}iframe{display:block;width:100%;height:100vh;border:0}</style></head>
+<body><iframe id="plugin" title="插件界面预览" sandbox="allow-scripts"></iframe>
+<script>
+'use strict';
+// Local bridge fixture only: no real account, admin API or model request is made.
+const now = Date.now();
+const iso = (seconds) => new Date(now + seconds * 1000).toISOString();
+const history = (index) => ({
+  window_start: iso(-3600 + index * 120),
+  window_end: iso(-3480 + index * 120),
+  recorded_at: iso(-3470 + index * 120),
+  requests: 20, min_input_tokens: 40000, excluded_small_requests: index % 3,
+  excluded_unknown_requests: 0, cache_ratio: [0.93, 0.88, 0.84][index % 3],
+  average_first_token_ms: [720, 2400, 9000][index % 3], first_token_samples: 20,
+  quality_grade: ['healthy', 'good', 'fair'][index % 3], qualified_requests: 20,
+  abnormal_requests: 0, unknown_requests: 0, models: [{ model: 'gpt-5.2', request_type: 'stream',
+    requests: 20, cache_ratio: [0.93, 0.88, 0.84][index % 3], average_first_token_ms: [720, 2400, 9000][index % 3],
+    first_token_samples: 20 }],
+});
+const account = (id, name, group, quality, extra = {}) => ({
+  id, name, platform: 'openai', type: 'apikey', status: 'active', schedulable: true,
+  read_ok: true, priority: 6, group, state: 'ready', rate_mode: 'upstream', fixed_rate: null,
+  account_rate: 1, upstream_rate: 1, effective_rate: 1, requests: 6, complete: false,
+  cache_ratio: .84, average_first_token_ms: 920, first_token_samples: 6,
+  min_input_tokens: 40000, excluded_small_requests: 2, excluded_unknown_requests: 0,
+  quality_grade: quality, quality_grade_cache_ratio: .84,
+  quality_excellent_requests: quality === 'healthy' ? 18 : 0,
+  quality_good_requests: quality === 'good' ? 17 : 0,
+  quality_fair_requests: quality === 'fair' ? 16 : 0,
+  quality_abnormal_requests: quality === 'abnormal' ? 8 : 0,
+  quality_unknown_requests: 0, quality_qualified_requests: quality === 'abnormal' ? 12 : 18,
+  error_metrics_available: false, status_since: iso(-420), last_failure_at: iso(-300),
+  last_recovery_attempt_at: iso(-280), failure_kind: quality === 'abnormal' ? 'quality' : '',
+  failure_count: quality === 'abnormal' ? 2 : 0, temporary_failures: 0,
+  recovery_attempts: quality === 'abnormal' ? 1 : 0, recovery_failures: 0,
+  degradation_level: quality === 'abnormal' ? 1 : 0, quality_bad_windows: quality === 'abnormal' ? 2 : 0,
+  quality_good_windows: quality === 'abnormal' ? 0 : 2, quality_scan_limit_reached: false,
+  quality_sampling: { window_known: true, requests: 6, first_token_samples: 6,
+    cache_ratio: quality === 'abnormal' ? .45 : .84, average_first_token_ms: quality === 'abnormal' ? 31000 : 920,
+    bad_windows: quality === 'abnormal' ? 2 : 0, good_windows: quality === 'abnormal' ? 0 : 2,
+    min_input_tokens: 40000, excluded_small_requests: 2, excluded_unknown_requests: 0,
+    result: quality, last_evaluated_at: iso(-300), history: [history(0), history(1), history(2)],
+    models: [{ model: 'gpt-5.2', request_type: 'stream', requests: 6, cache_ratio: .84,
+      average_first_token_ms: 920, first_token_samples: 6 }] },
+  ...extra,
+});
+const trend = Array.from({ length: 30 }, (_, index) => ({
+  time: iso(-(29 - index) * 60), switch_count: index < 22 ? 0 : index < 27 ? 1 : 2,
+  recovery_failures: index < 25 ? 0 : 1, temporary_failures: 0,
+  abnormal_accounts: index < 20 ? 0 : 1, callable_accounts: index < 20 ? 4 : 3,
+}));
+window.mock = {
+  requests: [], holdTypes: [], rejectTypes: [], omitTestSnapshot: false,
+  config: { admin_url: '', admin_api_key: '', account_ids: [3001, 3002, 3003, 3004],
+    poll_seconds: 60, window_minutes: 15, timeout_seconds: 15, upstream_rates_enabled: true,
+    automation_enabled: true, executor_hostname: 'demo-executor',
+    account_settings: [
+      { account_id: 3001, group: 'excellent', platform: 'openai', rate_mode: 'upstream' },
+      { account_id: 3002, group: 'good', platform: 'openai', rate_mode: 'upstream' },
+      { account_id: 3003, group: 'general', platform: 'openai', rate_mode: 'upstream' },
+      { account_id: 3004, group: 'always_on', platform: 'openai', rate_mode: 'upstream' }],
+    group_rules: {}, group_priorities: {}, platform_group_rules: {}, platform_group_priorities: {},
+    rule: {} },
+  snapshot: { version: '0.1.5-Beta2', hostname: 'demo-executor', mode: 'automatic', storage_ready: true,
+    sampling_active: true, sampling_since: iso(-1800), polling: false, last_poll: iso(0),
+    next_poll: iso(60), overall_state: 'watch', overall_reason: '1 个账号进入质量异常观察',
+    metrics: { window_minutes: 15, switch_count: 2, recovery_failures: 1, temporary_failures: 0,
+      fallback_triggered: false, fallback_count: 0, abnormal_accounts: 1, callable_accounts: 3,
+      managed_accounts: 4, abnormal_ratio: .25, trend: 'watch', history: trend },
+    switch_timeline: [{ time: iso(-480), platform: 'openai', previous_account_id: 3001,
+      previous_name: '主力 API Key', selected_account_id: 3002, selected_name: '备用 API Key',
+      reason: '主力 API Key 连续两个完整窗口异常；备用 API Key 按组优先级接管', duration_ms: 74 }],
+    config_audit: [], accounts: [
+      account(3001, '主力 API Key', 'excellent', 'healthy'),
+      account(3002, '备用 API Key', 'good', 'good'),
+      account(3003, '质量异常 API Key', 'general', 'abnormal', { state: 'paused',
+        schedulable: false, reason: '连续两个完整窗口异常，等待重试' }),
+      account(3004, '常开 API Key', 'always_on', 'fair')],
+    events: [
+      { time: iso(-480), account_id: 3001, account_name: '主力 API Key', action: 'paused',
+        message: '连续两个完整窗口异常，进入退避', category: 'recovery' },
+      { time: iso(-360), account_id: 3002, account_name: '备用 API Key', action: 'recovery_trial',
+        message: '按原组优先级恢复试运行', category: 'recovery' },
+      { time: iso(-240), account_id: 3003, account_name: '质量异常 API Key', action: 'paused',
+        message: '质量等级异常，等待重试', category: 'recovery' }]
+  },
+};
+const frame = document.getElementById('plugin');
+window.respond = (request, payload) => frame.contentWindow.postMessage({ source: 'sub2api-plugin-host',
+  bridge_token: 'ui-demo-token', request_id: request.request_id, type: `${request.type}.result`, ok: true, ...payload }, '*');
+window.addEventListener('message', (event) => {
+  const message = event.data;
+  if (event.source !== frame.contentWindow || !message || message.source !== 'sub2api-plugin-ui' || message.bridge_token !== 'ui-demo-token') return;
+  window.mock.requests.push(message);
+  if (!message.request_id) return;
+  if (message.type === 'config.load') window.respond(message, { config: window.mock.config });
+  if (message.type === 'config.save') { window.mock.config = message.config; window.respond(message, { config: message.config }); }
+  if (message.type === 'config.test') window.respond(message, { result: { success: true,
+    status_json: JSON.stringify(window.mock.snapshot) } });
+  if (message.type === 'plugin.status') window.respond(message, { result: { healthy: true,
+    status_json: JSON.stringify(window.mock.snapshot) } });
+});
+frame.src = `../ui/index.html?run=${Date.now()}#bridge_token=ui-demo-token`;
+</script></body></html>

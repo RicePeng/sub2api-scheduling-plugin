@@ -84,8 +84,12 @@ h1 { margin-top: 6px; font-size: 25px; line-height: 1.25; font-weight: 660; }
 .nav-monitor-actions { display: flex; align-items: center; gap: 6px; }
 .nav-monitor-actions button { white-space: nowrap; }
 #preview-panel { margin-bottom: 14px; }
-#view-rules .field { display: grid; gap: 5px; margin: 10px 0; }
-#view-rules .field input { width: 100%; }
+.feishu-notifications .check-line { flex: 0 0 auto; }
+.feishu-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 12px; padding: 12px 17px 6px; border-bottom: 1px solid #edf0ed; }
+.feishu-fields .field { display: grid; gap: 5px; min-width: 0; font-size: 11px; font-weight: 650; }
+.feishu-fields input, .feishu-fields select { width: 100%; min-width: 0; height: 34px; padding: 5px 8px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--surface); font-size: 12px; font-weight: 400; }
+.feishu-fields .field-help { grid-column: 1 / -1; overflow-wrap: anywhere; }
+#feishu-migration-note { margin: 12px 17px 0; padding: 8px 10px; border-radius: 4px; background: var(--gold-soft); color: var(--gold); font-size: 12px; }
 #runtime-retry-timeline { margin-top: 12px; }
 #platform-fallback-limit.rule-customized { border-color: var(--green); color: var(--green); background: var(--green-soft); }
 .platform-switch { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; font-size: 11px; color: var(--muted); }
@@ -99,6 +103,7 @@ h1 { margin-top: 6px; font-size: 25px; line-height: 1.25; font-weight: 660; }
 .monitor-refresh { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 11px; }
 .monitor-countdown { min-width: 98px; color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .manual-poll-button { min-height: 30px; padding: 4px 9px; font-size: 11px; }
+#open-account-request { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 5px 11px; white-space: nowrap; font-size: 12px; }
 .quality-grading-guide { margin: 0 0 10px; padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--muted); font-size: 11px; line-height: 1.65; }
 .quality-grading-guide summary { color: var(--ink); font-weight: 650; cursor: pointer; }
 .quality-grading-guide p { margin-top: 4px; }
@@ -462,6 +467,33 @@ h1 { margin-top: 6px; font-size: 25px; line-height: 1.25; font-weight: 660; }
 .runtime-detail-note strong { font-size: 11px; }
 .runtime-detail-note p { margin: 4px 0 0; color: var(--ink); font-size: 11px; overflow-wrap: anywhere; }
 .runtime-detail-note.sync-error { border-color: var(--danger); background: var(--danger-soft); }
+#account-request-dialog { width: min(680px, calc(100% - 28px)); max-width: 680px; }
+#account-request-dialog .field-label { margin-top: 14px; font-size: 12px; }
+#account-request-dialog .runtime-account-request > h3 { display: none; }
+#account-request-dialog .runtime-account-request { margin-top: 16px; }
+#account-request-dialog select, #account-request-dialog .runtime-scan-note { font-size: 12px; }
+#account-request-dialog .runtime-account-request input, #account-request-dialog .runtime-account-request textarea { font-size: 13px; line-height: 1.6; }
+#runtime-account-request-error { margin-top: 10px; color: var(--danger); }
+.request-toolbar, .dubias-result-head, .dubias-table-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
+.request-modes { display: inline-flex; padding: 3px; gap: 3px; border-radius: 6px; background: var(--surface-alt); border: 1px solid var(--line); }
+.request-modes button { min-height: 30px; border: 0; border-radius: 4px; padding: 5px 12px; background: transparent; color: var(--muted); font-weight: 600; font-size: 12px; }
+.request-modes button[aria-pressed="true"] { background: white; color: var(--green); box-shadow: 0 1px 4px #1b30241f; }
+.request-toolbar .runtime-scan-note, .runtime-account-request-actions .runtime-scan-note { margin: 0; }
+.runtime-account-request .field-label { margin-top: 12px; }
+.runtime-account-request input, .runtime-account-request textarea { width: 100%; padding: 8px 9px; border: 1px solid var(--line-strong); border-radius: 4px; background: white; color: var(--ink); font: inherit; font-size: 11px; }
+.runtime-account-request textarea { min-height: 110px; resize: vertical; }
+.runtime-account-request .runtime-scan-note { overflow-wrap: anywhere; }
+.dialog-actions.runtime-account-request-actions { align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-top: 14px; padding-top: 14px; }
+.runtime-account-request-actions button { margin-left: auto; white-space: nowrap; }
+#dubias-result { margin-top: 16px; padding: 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-alt); font-size: 12px; }
+#dubias-summary { font-size: 14px; overflow-wrap: anywhere; }
+#dubias-confidence { color: var(--green); font-weight: 650; }
+.dubias-table-head { margin-top: 12px; padding-bottom: 5px; font-size: 11px; color: var(--muted); }
+#dubias-matches { list-style: none; padding: 0; margin: 0 0 10px; counter-reset: rank; }
+#dubias-matches li { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: baseline; gap: 5px; padding: 6px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+#dubias-matches li::before { counter-increment: rank; content: counter(rank); color: var(--muted); }
+#dubias-matches li:first-child { color: var(--green); font-weight: 650; }
+#runtime-account-request-preview { width: 100%; min-height: 460px; margin-top: 10px; border: 1px solid var(--line); border-radius: 4px; background: white; }
 .runtime-detail-panel .dialog-head h2, .runtime-detail-panel .identity-block strong { overflow-wrap: anywhere; }
 .runtime-detail-panel .identity-block > div:nth-child(2) { min-width: 0; }
 .runtime-detail-status { margin-left: auto; padding: 3px 7px; border-radius: 3px; background: var(--surface-alt); color: var(--muted); font-size: 10px; }
@@ -565,6 +597,7 @@ h1 { margin-top: 6px; font-size: 25px; line-height: 1.25; font-weight: 660; }
   .quality-grade-basis { display: block; max-width: 100%; }
 }
 @media (max-width: 480px) {
+  .feishu-fields { grid-template-columns: minmax(0, 1fr); padding-inline: 12px; }
   .topbar-right { gap: 9px; }
   .version-label { padding: 3px 5px; font-size: 10px; }
   .preview-tag { max-width: 100px; line-height: 1.25; }

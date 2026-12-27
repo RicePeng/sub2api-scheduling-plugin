@@ -32,6 +32,7 @@ type managedAccount struct {
 	priorQualityPending                   bool
 	recordResetHistory                    bool
 	collectionElapsed                     time.Duration
+	usagePages                            int
 }
 
 func groupRank(group string) int {

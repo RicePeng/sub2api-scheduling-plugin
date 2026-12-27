@@ -152,7 +152,7 @@ func TestRealPluginProcessHandshakeForwardAndDurableManagement(t *testing.T) {
 	}
 
 	var mu sync.Mutex
-	schedulable, priority, writes, usageReads := true, 5, 0, 0
+	schedulable, priority, writes, usageReads, modelCalls := true, 5, 0, 0, 0
 	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("x-api-key") != "fixture-key" {
 			t.Error("management key missing")
@@ -177,7 +177,23 @@ func TestRealPluginProcessHandshakeForwardAndDurableManagement(t *testing.T) {
 				priority, writes = input.Priority, writes+1
 			}
 			data = map[string]any{"id": 7, "name": "fixture", "platform": "openai", "type": "apikey", "status": "active", "schedulable": schedulable, "priority": priority, "rate_multiplier": 2,
+				"extra":       map[string]any{"openai_responses_mode": "force_chat_completions"},
 				"credentials": map[string]any{"api_key": "must-not-leak", "base_url": "https://relay.example.com/v1"}}
+		case r.URL.Path == "/api/v1/admin/accounts/7/models":
+			data = []string{"test-model"}
+		case r.URL.Path == "/api/v1/admin/accounts/7/test":
+			modelCalls++
+			var body map[string]string
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body["prompt"] != "fixture-prompt" || body["model_id"] != "test-model" {
+				t.Error("wrong prompt or default model")
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"type":"content","text":"<html>test</html>"}
+
+data: {"type":"test_complete","success":true}
+
+`)
+			return
 		case r.URL.Path == "/api/v1/admin/usage":
 			usageReads++
 			data = map[string]any{"items": []any{}}
@@ -233,6 +249,45 @@ func TestRealPluginProcessHandshakeForwardAndDurableManagement(t *testing.T) {
 	mu.Lock()
 	beforeReads := usageReads
 	mu.Unlock()
+	// The host persists the normalized form and may apply it again after
+	// restarting or before a manual poll. Only the first apply may send.
+	requestConfig := c
+	requestConfig.AccountRequest = config.AccountRequest{Token: "r1", AccountID: 7, Prompt: "fixture-prompt"}
+	validation, err := transport.ValidateConfig(ctx, &pluginv1.ValidateConfigRequest{ConfigJson: requestConfig.JSON()})
+	if err != nil || !validation.Valid || bytes.Contains(validation.NormalizedConfigJson, []byte("fixture-prompt")) {
+		t.Fatalf("one-shot command rejected or prompt persisted: %v %v", err, validation.GetMessage())
+	}
+	receipt := validation.NormalizedConfigJson
+	for range 2 {
+		apply, err := transport.ApplyConfig(ctx, &pluginv1.ApplyConfigRequest{ConfigJson: receipt})
+		if err != nil || !apply.Applied {
+			t.Fatalf("receipt apply: %v %v", err, apply.GetMessage())
+		}
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			h, err := transport.Health(ctx, &pluginv1.HealthRequest{})
+			var snapshot struct {
+				LastPoll string                              `json:"last_poll"`
+				Request  struct{ State, Token, HTML string } `json:"account_request"`
+			}
+			if err != nil || json.Unmarshal([]byte(h.StatusJson), &snapshot) != nil || snapshot.LastPoll != last {
+				t.Fatal("one-shot command changed the sampling cycle or broke status")
+			}
+			if snapshot.Request.State == "done" && snapshot.Request.Token == "r1" && snapshot.Request.HTML == "<html>test</html>" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("missing request result: %+v", snapshot.Request)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	mu.Lock()
+	calls, reads := modelCalls, usageReads
+	mu.Unlock()
+	if calls != 1 || reads != beforeReads {
+		t.Fatalf("command replayed or monitor restarted: model calls=%d, reads=%d -> %d", calls, beforeReads, reads)
+	}
 	manual, err := transport.TestConfig(ctx, &pluginv1.TestConfigRequest{ConfigJson: c.JSON()})
 	if err != nil || !manual.Success {
 		t.Fatalf("manual request rejected: %+v %v", manual, err)

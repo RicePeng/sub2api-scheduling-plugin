@@ -3,13 +3,10 @@ package monitor
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -85,7 +82,7 @@ func (a *limitedUsageAPI) Rates(ctx context.Context) (map[int64]*adminapi.RateSn
 
 func (a *limitedUsageAPI) RecentUsageSince(ctx context.Context, id int64, since, until time.Time, minInputTokens int64, anchors ...string) (adminapi.Window, error) {
 	window, err := a.fakeAPI.RecentUsageSince(ctx, id, since, until, minInputTokens, anchors...)
-	if id == a.waitID {
+	if id == a.waitID || a.waitID == 0 {
 		<-ctx.Done()
 		return window, ctx.Err()
 	}
@@ -122,14 +119,34 @@ func TestCollectionDeadlineKeepsVerifiedHistoryAndLimitsPlatformImpact(t *testin
 				row.QualityGrade != "healthy" || ledgerOf(t, store).Records["7"].BadWindows != 0 || !api.accounts[7].Schedulable || api.accounts[8].Schedulable {
 				t.Fatalf("timeout discarded verified health or used partial data: %+v, %+v", s.Collection, row)
 			}
-			if cycleBudget == 1 {
-				if s.Collection.SkippedAccounts != 3 || snapshotAccount(t, e, 10).SampleState != "skipped" || api.accounts[10].Schedulable {
-					t.Fatal("whole-cycle deadline did not skip usage and retain the remaining platform")
-				}
-			} else if s.Collection.SkippedAccounts != 0 || !api.accounts[10].Schedulable {
-				t.Fatal("single-account deadline blocked unaffected platform failover")
+			if s.Collection.SkippedAccounts != 0 || snapshotAccount(t, e, 10).SampleState == "skipped" || !api.accounts[10].Schedulable {
+				t.Fatal("one slow account blocked unaffected platform failover")
 			}
 		})
+	}
+}
+
+func TestCollectionSkipsQueuedAccountsAfterRoundExpires(t *testing.T) {
+	var accounts []adminapi.Account
+	for i := range maxConcurrentReads + 1 {
+		accounts = append(accounts, account(int64(i+1), "openai", "apikey", 6, true))
+	}
+	e, c, api, _, now := setup(t, accounts...)
+	c.AccountCollectionSeconds, c.CycleCollectionSeconds = 1, 1
+	if err := e.Apply(c); err != nil {
+		t.Fatal(err)
+	}
+	e.newAPI = func(config.Config) API { return &limitedUsageAPI{fakeAPI: api} }
+	e.Cycle(context.Background(), now)
+	status := e.Snapshot()
+	if status.Collection == nil || status.Collection.TimeoutAccounts != maxConcurrentReads ||
+		status.Collection.SkippedAccounts != 1 || api.usageReads != maxConcurrentReads {
+		t.Fatalf("unexpected work after collection deadline: %+v, reads=%d", status.Collection, api.usageReads)
+	}
+	for i, row := range status.Accounts {
+		if row.ID != accounts[i].ID || (row.SampleState == "skipped") != (i == maxConcurrentReads) {
+			t.Fatalf("results out of order or wrong budget accounting: %+v", row)
+		}
 	}
 }
 
@@ -153,34 +170,60 @@ func TestMonitoringSnapshotsSurviveRestartAndRespectScope(t *testing.T) {
 	}
 }
 
-func TestFeishuDeliverySignsAndRetriesAfterCooldown(t *testing.T) {
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var message struct {
-			Timestamp, Sign string
-			Content         map[string]string
-		}
-		if err := json.NewDecoder(r.Body).Decode(&message); err != nil {
-			t.Error(err)
-		}
-		signature := hmac.New(sha256.New, []byte(message.Timestamp+"\nsecret")).Sum(nil)
-		if message.Sign != base64.StdEncoding.EncodeToString(signature) || !strings.Contains(message.Content["text"], "#7") {
-			t.Errorf("invalid signed alert: %+v", message)
-		}
-		if requests.Add(1) == 1 {
-			fmt.Fprint(w, `{"code":19024}`)
-			return
-		}
-		fmt.Fprint(w, `{"code":0}`)
-	}))
-	defer server.Close()
+type feishuAlertTransport func(*http.Request) (*http.Response, error)
+
+func (f feishuAlertTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestFeishuAppDeliveryReusesTokenAndRetriesAfterCooldown(t *testing.T) {
 	c := config.Defaults()
 	c.AutomationEnabled, c.FeishuNotifyEnabled = true, true
 	c.AccountIDs = []int64{7}
-	c.FeishuWebhook, c.FeishuSecret = server.URL, "secret"
+	c.FeishuAppID, c.FeishuAppSecret = "cli_fixture", "fixture-app-secret"
+	c.FeishuReceiveIDType, c.FeishuReceiveID = "chat_id", "oc_fixture"
+	var tokens, requests atomic.Int32
+	transport := feishuAlertTransport(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			t.Error("Feishu API requires a JSON POST")
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		var reply string
+		switch r.URL.String() {
+		case "https://accounts.feishu.cn/oauth/v3/token":
+			tokens.Add(1)
+			if body["grant_type"] != "client_credentials" || body["client_id"] != c.FeishuAppID ||
+				body["client_secret"] != c.FeishuAppSecret || body["scope"] != "im:message:send_as_bot" || r.Header.Get("Authorization") != "" {
+				t.Error("invalid app token request")
+			}
+			reply = `{"code":0,"access_token":"fixture-tenant-token","expires_in":7200,"token_type":"Bearer","scope":"im:message:send_as_bot"}`
+		case "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id":
+			var content struct{ Text string }
+			if r.Header.Get("Authorization") != "Bearer fixture-tenant-token" || body["receive_id"] != c.FeishuReceiveID ||
+				body["msg_type"] != "text" || json.Unmarshal([]byte(body["content"]), &content) != nil ||
+				!strings.Contains(content.Text, "#7") || !strings.Contains(content.Text, "\n") {
+				t.Error("invalid app identity, recipient or encoded text alert")
+			}
+			for _, value := range body {
+				if strings.Contains(value, c.FeishuAppSecret) || strings.Contains(value, "fixture-tenant-token") {
+					t.Error("credentials leaked into message request")
+				}
+			}
+			reply = `{"code":0,"data":{"message_id":"om_fixture"}}`
+			if requests.Add(1) == 1 {
+				reply = `{"code":230002,"msg":"fixture-app-secret fixture-tenant-token"}`
+			}
+		default:
+			t.Error("unexpected Feishu endpoint")
+			return nil, fmt.Errorf("unexpected endpoint")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	})
 	status := Status{SamplingActive: true, Accounts: []AccountStatus{{ID: 7, SampleState: "timeout"}}}
-	n := feishuNotifier{}
-	ctx := context.Background()
+	n := feishuNotifier{client: &http.Client{Transport: transport}}
+	ctx := t.Context()
 	now := time.Now()
 	ledger := &Ledger{}
 	for i := 0; i < 3; i++ {
@@ -188,7 +231,7 @@ func TestFeishuDeliverySignsAndRetriesAfterCooldown(t *testing.T) {
 		n.mu.Lock()
 		inFlight := n.inFlight
 		n.mu.Unlock()
-		if i < 2 && inFlight {
+		if i < 2 && (inFlight || tokens.Load() != 0) {
 			t.Fatal("collection alert triggered before the third failure")
 		}
 	}
@@ -203,6 +246,12 @@ func TestFeishuDeliverySignsAndRetriesAfterCooldown(t *testing.T) {
 		t.Fatalf("did not receive delivery state %q: %+v", state, n.status())
 	}
 	waitDelivery("failed")
+	if message := n.status().Message; strings.Contains(message, c.FeishuAppSecret) || strings.Contains(message, "fixture-tenant-token") {
+		t.Fatal("Feishu error leaked credentials into delivery status")
+	}
+	status.Accounts[0].SampleState = "skipped"
+	n.observe(ctx, c, status, ledger, true, now.Add(30*time.Second))
+	status.Accounts[0].SampleState = "timeout"
 	n.observe(ctx, c, status, ledger, true, now.Add(time.Minute))
 	n.mu.Lock()
 	inFlight := n.inFlight
@@ -212,9 +261,12 @@ func TestFeishuDeliverySignsAndRetriesAfterCooldown(t *testing.T) {
 	}
 	n.observe(ctx, c, status, ledger, true, now.Add(6*time.Minute))
 	waitDelivery("sent")
+	if tokens.Load() != 1 || requests.Load() != 2 {
+		t.Fatal("cooldown retry should send once with the cached tenant token")
+	}
 	c.AutomationEnabled, c.PreviewMode = false, true
 	n.observe(ctx, c, status, ledger, false, now.Add(12*time.Minute))
-	if n.status() != nil || requests.Load() != 2 {
+	if n.status() != nil || requests.Load() != 2 || tokens.Load() != 1 {
 		t.Fatal("preview did not suspend notifications")
 	}
 }

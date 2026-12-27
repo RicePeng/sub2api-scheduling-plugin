@@ -38,7 +38,18 @@ window.addEventListener('message', (event) => {
   if (!message.request_id || window.mock.holdTypes.includes(message.type)) return;
   if (window.mock.rejectTypes.includes(message.type)) { window.respond(message, { ok: false, error: 'ui-secret-canary: permission denied' }); return; }
   if (message.type === 'config.load') window.respond(message, { config: window.mock.config });
-  if (message.type === 'config.save') { window.mock.config = message.config; window.respond(message, { config: message.config }); }
+  if (message.type === 'config.save') {
+    window.mock.config = { ...message.config };
+    const command = message.config.account_request;
+    if (command?.prompt || command?.mode === 'dubias') {
+      window.mock.config.account_request = { token: command.token };
+      window.mock.snapshot.account_request = {
+        token: command.token, account_id: command.account_id, model: command.model, state: 'running',
+        ...(command.mode === 'dubias' ? { mode: 'dubias', samples: command.samples, completed: 0 } : {}),
+      };
+    }
+    window.respond(message, { config: window.mock.config });
+  }
   if (message.type === 'config.test') {
     if (window.mock.config.automation_enabled || window.mock.config.preview_mode) {
       window.mock.snapshot.polling = true;
