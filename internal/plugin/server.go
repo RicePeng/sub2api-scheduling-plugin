@@ -17,6 +17,7 @@ import (
 	pluginv1 "sub2api.local/cache-manager/internal/hostapi"
 	"sub2api.local/cache-manager/internal/monitor"
 	"sub2api.local/cache-manager/internal/transport"
+	"sub2api.local/cache-manager/internal/updates"
 )
 
 const ID = "local.cache-rate-manager"
@@ -24,26 +25,35 @@ const Capability = "openai.oauth.outbound_transport.v1"
 
 type Server struct {
 	pluginv1.UnimplementedTransportPluginServer
-	version        string
-	engine         *monitor.Engine
-	forward        *transport.Forwarder
-	cancel         context.CancelFunc
-	mu             sync.Mutex
-	broker         *hcplugin.GRPCBroker
-	hostConn       *grpc.ClientConn
-	ctx            context.Context
-	applyMu        sync.Mutex
-	requestMu      sync.Mutex
-	pendingRequest config.AccountRequest
-	requestState   *monitor.AccountRequestStatus
-	requestRetired bool
-	requestCancel  context.CancelFunc
+	version            string
+	engine             *monitor.Engine
+	forward            *transport.Forwarder
+	cancel             context.CancelFunc
+	mu                 sync.Mutex
+	broker             *hcplugin.GRPCBroker
+	hostConn           *grpc.ClientConn
+	ctx                context.Context
+	applyMu            sync.Mutex
+	requestMu          sync.Mutex
+	pendingRequest     config.AccountRequest
+	requestState       *monitor.AccountRequestStatus
+	fingerprintHistory map[int64]*monitor.FingerprintResult
+	requestRetired     bool
+	requestCancel      context.CancelFunc
+	configApplied      bool
+	pendingUpdate      string
+	pendingPanel       panelAction
+	feishuTest         *panelStatus
+	statistics         *panelStatus
+	sendTest           func(context.Context, config.Config) (string, error)
+	updateState        *updateStatus
+	checkLatest        func(context.Context, string) (updates.Release, error)
 }
 
 func New(version, hostname string) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{ctx: ctx, version: version, engine: monitor.New(version, hostname),
-		forward: transport.New(), cancel: cancel}
+		forward: transport.New(), cancel: cancel, checkLatest: updates.Check, sendTest: monitor.TestFeishu}
 	go s.engine.Run(ctx)
 	return s
 }
@@ -71,8 +81,18 @@ func (s *Server) GetInfo(context.Context, *pluginv1.GetInfoRequest) (*pluginv1.G
 }
 
 func (s *Server) Health(context.Context, *pluginv1.HealthRequest) (*pluginv1.HealthResponse, error) {
-	snapshot := s.engine.Snapshot()
+	snapshot := struct {
+		monitor.Status
+		UpdateCheck *updateStatus `json:"update_check,omitempty"`
+		FeishuTest  *panelStatus  `json:"feishu_test,omitempty"`
+		Statistics  *panelStatus  `json:"statistics,omitempty"`
+	}{Status: s.engine.Snapshot()}
 	s.requestMu.Lock()
+	snapshot.UpdateCheck = s.updateState
+	snapshot.FeishuTest = s.feishuTest
+	if result := s.statistics; result != nil && (result.expires.IsZero() || time.Now().Before(result.expires)) {
+		snapshot.Statistics = result
+	}
 	if result := s.requestState; result != nil && !s.requestRetired {
 		copy := *result
 		snapshot.AccountRequest = &copy
@@ -85,16 +105,43 @@ func (s *Server) Health(context.Context, *pluginv1.HealthRequest) (*pluginv1.Hea
 
 func (s *Server) ValidateConfig(_ context.Context, request *pluginv1.ValidateConfigRequest) (*pluginv1.ValidateConfigResponse, error) {
 	c, err := config.Decode(request.ConfigJson)
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	// The host serializes validation and application. A subsequent validation
+	// supersedes an unconsumed check, including when restoring an earlier config.
+	s.pendingUpdate = ""
+	s.pendingPanel = panelAction{}
+	s.pendingRequest = config.AccountRequest{}
 	if err != nil {
 		return &pluginv1.ValidateConfigResponse{Valid: false, Message: err.Error()}, nil
+	}
+	if c.FeishuTest != "" || c.StatisticsRequest.Token != "" {
+		if err := s.preparePanel(&c); err != nil {
+			return &pluginv1.ValidateConfigResponse{Message: err.Error()}, nil
+		}
+	}
+	if token := c.UpdateCheck; token != "" {
+		c.UpdateCheck = ""
+		// A disabled plugin's temporary validation process has no active
+		// configuration and will exit before it can serve a health result.
+		if !s.configApplied {
+			return &pluginv1.ValidateConfigResponse{Message: "请先在宿主中启用插件，再检查更新"}, nil
+		}
+		if !s.engine.MatchesConfig(c) {
+			return &pluginv1.ValidateConfigResponse{Message: "当前配置与运行节点不一致，请刷新后再检查更新"}, nil
+		}
+		if state := s.updateState; state != nil && (state.State == "running" || state.Token == token) {
+			return &pluginv1.ValidateConfigResponse{Message: "正在检查更新或该请求已提交，请查看检查结果"}, nil
+		}
+		// Only the live plugin retains the token. The host persists its ordinary
+		// configuration, so a restart or downgrade cannot replay the request.
+		s.pendingUpdate = token
 	}
 	if r := c.AccountRequest; r.IsCommand() {
 		c.AccountRequest = config.AccountRequest{}
 		if !s.engine.MatchesConfig(c) {
 			return &pluginv1.ValidateConfigResponse{Message: "当前配置与运行节点不一致，请刷新后再发送"}, nil
 		}
-		s.requestMu.Lock()
-		defer s.requestMu.Unlock()
 		if state := s.requestState; state != nil && (state.State == "running" || state.Token == r.Token) {
 			return &pluginv1.ValidateConfigResponse{Message: "已有账号请求正在执行或该请求已提交，请先查看结果"}, nil
 		}
@@ -117,12 +164,41 @@ func (s *Server) ApplyConfig(_ context.Context, request *pluginv1.ApplyConfigReq
 	}
 	receipt := c.AccountRequest
 	c.AccountRequest = config.AccountRequest{}
+	panelReceipt := c.PanelReceipt
+	c.PanelReceipt = ""
+	if c.FeishuTest != "" || c.StatisticsRequest.Token != "" {
+		return &pluginv1.ApplyConfigResponse{Message: "飞书测试和用量统计须先由宿主校验"}, nil
+	}
 	if receipt.IsCommand() {
 		return &pluginv1.ApplyConfigResponse{Message: "账号请求须先由宿主校验"}, nil
+	}
+	if c.UpdateCheck != "" {
+		return &pluginv1.ApplyConfigResponse{Message: "检查更新须先由宿主校验"}, nil
 	}
 	s.requestMu.Lock()
 	pending := s.pendingRequest
 	s.pendingRequest = config.AccountRequest{}
+	action := s.pendingPanel
+	s.pendingPanel = panelAction{}
+	if panelReceipt != "" && panelReceipt == action.token {
+		defer s.requestMu.Unlock()
+		if !s.engine.MatchesConfig(c) {
+			return &pluginv1.ApplyConfigResponse{Message: "运行配置已变化，请刷新后再试"}, nil
+		}
+		s.startPanel(c, action)
+		return &pluginv1.ApplyConfigResponse{Applied: true, Message: "操作已提交"}, nil
+	}
+	if token := s.pendingUpdate; token != "" {
+		s.pendingUpdate = ""
+		if receipt.Token != "" || panelReceipt != "" || !s.engine.MatchesConfig(c) {
+			s.requestMu.Unlock()
+			return &pluginv1.ApplyConfigResponse{Message: "运行配置已变化，请刷新后再检查更新"}, nil
+		}
+		s.updateState = &updateStatus{Token: token, State: "running"}
+		s.requestMu.Unlock()
+		go s.runUpdateCheck(token)
+		return &pluginv1.ApplyConfigResponse{Applied: true, Message: "正在检查更新"}, nil
+	}
 	if receipt.Token != "" && receipt.Token == pending.Token {
 		if !s.engine.MatchesConfig(c) {
 			s.requestMu.Unlock()
@@ -146,6 +222,24 @@ func (s *Server) ApplyConfig(_ context.Context, request *pluginv1.ApplyConfigReq
 	// Account IDs can be reused by another host. Hide retired results, while
 	// retaining the single-flight lock until an existing request has finished.
 	s.requestMu.Lock()
+	s.configApplied = true
+	if previous := s.statistics; previous != nil && (connectionChanged || !slices.Equal(previous.ids, c.AccountIDs)) {
+		previous.cancel()
+		s.statistics = nil
+	}
+	if previous := s.feishuTest; previous != nil && (connectionChanged || c.PreviewMode || !previous.sameDestination(c)) {
+		previous.cancel()
+		s.feishuTest = nil
+	}
+	if connectionChanged {
+		clear(s.fingerprintHistory)
+	} else {
+		for id := range s.fingerprintHistory {
+			if !slices.Contains(c.AccountIDs, id) {
+				delete(s.fingerprintHistory, id)
+			}
+		}
+	}
 	if state := s.requestState; state != nil && (connectionChanged || !slices.Contains(c.AccountIDs, state.AccountID)) {
 		s.requestRetired = true
 		if s.requestCancel != nil {
@@ -160,11 +254,17 @@ func (s *Server) runAccountRequest(ctx context.Context, c config.Config, request
 	client := adminapi.New(c.AdminURL, c.AdminAPIKey, 5*time.Minute)
 	defer client.Close()
 	var result adminapi.AccountRequestResult
+	var models []adminapi.AccountModel
 	var report *monitor.FingerprintResult
 	var err error
-	if request.Mode == config.RequestModeDubias {
+	switch request.Mode {
+	case config.RequestModeModels:
+		listCtx, cancel := context.WithTimeout(ctx, time.Duration(c.TimeoutSeconds)*time.Second)
+		models, err = client.AccountTextModels(listCtx, request.AccountID)
+		cancel()
+	case config.RequestModeDubias:
 		report, err = s.runFingerprint(ctx, c, client, request)
-	} else {
+	default:
 		result, err = client.RunAccountRequest(ctx, request.AccountID,
 			adminapi.AccountRequest{Model: request.Model, Prompt: request.Prompt})
 	}
@@ -175,15 +275,29 @@ func (s *Server) runAccountRequest(ctx context.Context, c config.Config, request
 	state := s.requestState
 	now := time.Now().UTC()
 	state.EndedAt = &now
+	state.DurationMs = now.Sub(state.StartedAt).Milliseconds()
 	if err != nil {
 		state.State, state.Error = "failed", err.Error()
 		return
 	}
 	state.State = "done"
-	if report != nil {
-		state.Fingerprint = report
-	} else {
+	switch request.Mode {
+	case config.RequestModeModels:
+		// Keep the periodic health snapshot small even for very large catalogs.
+		const limit = 500
+		if len(models) > limit {
+			models = slices.Clone(models[:limit])
+			state.Notice = "仅展示前 500 个文本模型，其他模型可手动填写。"
+		}
+		state.Models = models
+	case config.RequestModeDubias:
+		if !s.requestRetired {
+			s.recordFingerprint(state, report, now)
+		}
+	default:
 		state.Model, state.HTML = result.Model, result.HTML
+		state.Text, state.Format, state.Notice = result.Text, result.Format, result.Notice
+		state.Usage = result.Usage
 	}
 }
 

@@ -7,66 +7,77 @@
   <title>账号调用管理</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/styles.css">
+  <link rel="stylesheet" href="assets/dashboard.css">
+  <link rel="stylesheet" href="assets/monitor-rows.css">
+  <link rel="stylesheet" href="assets/accounts.css">
+  <link rel="stylesheet" href="assets/detail.css">
+  <link rel="stylesheet" href="assets/rules.css">
+  <link rel="stylesheet" href="assets/operations.css">
+  <link rel="stylesheet" href="assets/replay.css">
+  <script src="assets/replay.js" defer></script>
+  <link rel="stylesheet" href="assets/statistics.css">
+  <script src="assets/statistics.js" defer></script>
   <script src="assets/app.js" defer></script>
 </head>
 <body>
   <div class="shell">
     <header class="topbar" id="top">
       <a class="brand" href="#top" aria-label="账号管理与监控首页">
-        <span class="brand-mark">S</span>
-        <span>账号调用管理</span>
+        <span class="brand-mark">
+          <svg aria-hidden="true" width="26" height="26" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 19h4c5 0 5-10 10-10h4m-4-4 4 4-4 4"/>
+            <path d="M5 9h4c1.3 0 2.4.6 3.3 1.5M16 17.5c.9.9 1.8 1.5 3.2 1.5H23m-4-4 4 4-4 4" stroke="#8bf1cd"/>
+          </svg>
+        </span>
+        <h1><span>Sub2API</span> 账号调度中心</h1>
       </a>
       <div class="topbar-right">
-        <span class="version-label" id="top-version">v0.1.7</span>
-        <span class="preview-tag"><span class="preview-dot"></span><span id="bridge-state">正在连接宿主</span></span>
+        <div class="version-tools">
+          <span class="version-label" id="top-version">v0.1.8</span>
+          <button id="check-update" type="button" aria-haspopup="dialog" aria-controls="update-dialog">
+            <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>
+            检查更新
+          </button>
+        </div>
+        <div class="header-status">
+          <span class="preview-tag"><span class="preview-dot"></span><span id="bridge-state">正在连接宿主</span></span>
+          <span id="automation-status">待设置账号倍率</span>
+        </div>
       </div>
     </header>
 
     <main>
-      <section class="intro">
-        <div>
-          <div class="eyebrow">SUB2API / API KEY</div>
-          <h1>账号管理与监控</h1>
-          <p class="lede">账号分组、运行指标、自动化规则和连接状态。</p>
-        </div>
-        <div class="runtime-state"><span class="state-indicator"></span><span>插件管理</span><span class="separator">|</span><span id="automation-status">待设置账号倍率</span></div>
-      </section>
       <p id="runtime-error" class="inline-error error" role="status" hidden></p>
-      <p id="action-message" class="inline-error" role="status" aria-live="polite" hidden></p>
+      <div id="action-feedback" hidden>
+        <p id="action-message" role="status" aria-live="polite"></p>
+        <button id="dismiss-feedback" type="button" aria-label="关闭提示">×</button>
+      </div>
 
       <nav class="section-nav" aria-label="页面目录">
+        <label class="platform-switch"><span>平台</span><select id="platform-select" aria-label="平台种类"><option value="unknown">待识别</option></select></label>
         <div class="section-nav-links">
-          <label class="platform-switch">平台 <select id="platform-select" aria-label="平台种类"><option value="unknown">待识别</option></select></label>
-          <a class="active" aria-current="page" href="#view-monitor">账号监控</a>
-          <a href="#view-groups">账号管理 <span class="tab-count" id="account-count">0</span></a>
-          <a href="#view-rules">监控规则</a>
-          <a href="#view-connection">管理连接与运行状态</a>
-          <a href="#view-events">操作记录</a>
-          <a href="#view-audit">配置审计</a>
+          <a class="active" aria-current="page" href="#view-monitor" aria-label="账号监控"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg><span>账号</span>监控</a>
+          <a href="#view-groups" aria-label="账号管理"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 20v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2m0-16a4 4 0 0 1 0 8m3 2a5 5 0 0 1 3 5"/></svg>账号<span>管理</span><span class="tab-count" id="account-count">0</span></a>
+          <a href="#view-statistics" aria-label="用量统计"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4v16h16M9 15v-4m5 4V5m5 10V8"/></svg><span>用量</span>统计</a>
+          <a href="#view-rules" aria-label="监控规则"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m6 0h8M3 17h8m6 0h4"/><circle cx="10" cy="7" r="3"/><circle cx="14" cy="17" r="3"/></svg><span>监控</span>规则</a>
+          <a href="#view-connection" aria-label="管理连接与运行状态"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l2-2"/></svg><span>管理</span>连接</a>
+          <a href="#view-events" aria-label="操作记录"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 11a8.5 8.5 0 1 1 2 7M4 5v6h6m2-4v5l3 2"/></svg><span>操作</span>记录</a>
+          <a href="#view-audit" aria-label="配置审计"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H5V3h1m3 6h4m-4 6 2 2 4-5"/></svg><span>配置</span>审计</a>
         </div>
         <div class="nav-monitor-actions"><button class="button" id="preview-toggle" type="button" disabled>调度预演</button><button class="automation-action is-off" id="automation-toggle" type="button" disabled title="先保存管理连接并添加账号">启动监控</button></div>
       </nav>
 
-      <section class="view" id="view-groups" aria-labelledby="groups-heading">
-        <div class="view-heading">
-          <div><h2 id="groups-heading">账号管理</h2><p>添加账号、调整所属组和倍率、设置组内是否参与调用。</p></div>
-          <div class="group-view-actions">
-            <div class="sort-control"><span>组内倍率排序</span><select id="sort-direction" aria-label="组内倍率排序方向"><option value="asc">低 → 高</option><option value="desc">高 → 低</option></select></div>
-            <div id="add-account-form" class="add-account-form">
-              <label class="sr-only" for="new-account-id">账号 ID</label>
-              <input id="new-account-id" name="account_id" inputmode="numeric" pattern="[0-9]+" placeholder="输入账号 ID" aria-describedby="add-account-error" disabled>
-              <button class="button primary" id="add-account-button" type="button" disabled>添加 ID 到临时组</button>
-            </div>
-          </div>
-        </div>
-        <p class="inline-error" id="add-account-error" role="status" hidden></p>
-
-        <div id="groups-list" class="groups-list" aria-live="polite"></div>
-      </section>
-
       <section class="view" id="view-monitor" aria-labelledby="monitor-heading">
         <div class="view-heading">
-          <div><h2 id="monitor-heading">账号监控</h2><p>展示质量等级、当前进度和最近 3 个完整窗口。每窗采样 20 次。</p></div>
+          <div class="monitor-title"><h2 id="monitor-heading">账号监控</h2>
+            <details class="quality-grading-guide">
+              <summary>质量等级说明</summary>
+              <div>
+                <p id="quality-grade-legend"></p>
+                <p>每 20 次有效请求组成一个窗口，保留最近 3 个完整窗口。单次请求的缓存和首字需同时达标，窗口取达标次数足够的最高等级。首字缺失时显示“待评估”。</p>
+              </div>
+            </details>
+          </div>
           <div class="monitor-refresh">
             <span class="state-indicator"></span><span id="monitor-poll-label">采样未启用</span><span id="monitor-countdown" class="monitor-countdown">未启用采集</span>
             <div class="button-group">
@@ -77,20 +88,22 @@
             </div>
           </div>
         </div>
-        <details class="quality-grading-guide">
-          <summary>质量等级说明</summary>
-          <p id="quality-grade-legend"></p>
-          <p>每次请求按缓存和首字同时判定等级。窗口按“达到该等级或更高”的请求数取最高达标等级。首字样本缺失时显示“待评估”。</p>
-        </details>
         <section class="account-overview" aria-labelledby="account-overview-heading">
-          <div class="overview-heading"><h3 id="account-overview-heading">账号运行情况</h3><span id="overview-reason">监控未启动</span></div>
+          <div class="overview-heading">
+            <div class="availability-ring" aria-hidden="true">
+              <svg viewBox="0 0 100 100"><circle r="43" cx="50" cy="50"/><circle id="availability-arc" r="43" cx="50" cy="50" pathLength="100" stroke-dasharray="0 100"/></svg>
+              <strong id="overview-availability">—</strong>
+            </div>
+            <div class="overview-headline"><h3 id="account-overview-heading">当前平台可调用率</h3><strong id="overview-platform">待识别</strong><span id="overview-fraction">尚无监控账号</span>
+              <a id="overview-setup" href="#view-connection" hidden>配置管理连接 →</a>
+            </div>
+          </div>
           <div class="overview-metric-groups">
-            <dl class="overview-metrics">
-              <div class="overview-stat"><dt>监控账号</dt><dd id="overview-total">0</dd></div>
-              <div class="overview-stat callable"><dt>可调用</dt><dd id="overview-callable">0</dd></div>
-              <div class="overview-stat exceptional"><dt>不可调用区</dt><dd id="overview-exception">0</dd></div>
-              <div class="overview-stat needs-rate"><dt>待设置倍率</dt><dd id="overview-needs-rate">0</dd></div>
-              <div class="overview-stat overall"><dt>运行状态</dt><dd id="overview-state">未启动</dd></div>
+            <dl class="overview-metrics overview-primary">
+              <div class="overview-stat"><dt><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="M5.5 16c.6-3.6 6.4-3.6 7 0M15 9h3m-3 4h3"/></svg>监控账号</dt><dd id="overview-total">0</dd></div>
+              <div class="overview-stat callable"><dt><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>可调用</dt><dd id="overview-callable">0</dd></div>
+              <div class="overview-stat exceptional"><dt><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></svg>不可调用</dt><dd id="overview-exception">0</dd></div>
+              <div class="overview-stat needs-rate"><dt><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="7" r="2.5"/><circle cx="17" cy="17" r="2.5"/><path d="M5 19 19 5"/></svg>待设置倍率</dt><dd id="overview-needs-rate">0</dd></div>
             </dl>
             <dl class="overview-metrics overview-metrics-detail">
               <div class="overview-stat"><dt>窗口切换</dt><dd id="overview-switches">0</dd></div>
@@ -101,24 +114,29 @@
             </dl>
           </div>
         </section>
+        <div class="monitor-insights">
         <section class="rule-section monitoring-timeline" aria-labelledby="monitoring-timeline-heading">
           <div class="rule-section-head"><div><h3 id="monitoring-timeline-heading">调度决策时间线</h3><p>最近 50 次已确认的主调度切换。</p></div><span id="monitoring-timeline-count" class="runtime-pill">0 条</span></div>
           <ol id="monitoring-timeline-list" class="monitoring-timeline-list"></ol>
           <p id="monitoring-timeline-empty" class="runtime-scan-note">暂无切换记录</p>
         </section>
+        <section class="rule-section monitoring-trend" aria-labelledby="monitoring-trend-heading">
+          <div class="rule-section-head"><div><h3 id="monitoring-trend-heading">整体指标趋势</h3><p>全部平台 · 每 5 分钟记录一次，最多保留 24 小时</p></div>
+            <span id="overview-state">未启动</span>
+          </div>
+          <ol id="monitoring-trend-list" class="monitoring-trend-list"></ol>
+          <p id="monitoring-trend-empty" class="runtime-scan-note">暂无趋势数据</p>
+          <p id="overview-reason">监控未启动</p>
+          <p id="snapshot-error" class="dialog-error" role="status" hidden></p>
+        </section>
+        </div>
         <section class="rule-section" id="preview-panel" hidden>
           <div class="rule-section-head"><div><h3>调度预演结果</h3><p>按当前宿主状态推演本轮操作，账号表保留宿主实际开关和优先级。</p></div></div>
           <ol id="preview-actions" class="monitoring-timeline-list"></ol>
           <p id="preview-empty" class="runtime-scan-note">等待首轮预演</p>
         </section>
-        <section class="rule-section monitoring-trend" aria-labelledby="monitoring-trend-heading">
-          <div class="rule-section-head"><div><h3 id="monitoring-trend-heading">整体指标趋势</h3><p>按 5 分钟间隔保存，最多保留 288 个快照。切换数按监控统计窗口计算。</p></div></div>
-          <ol id="monitoring-trend-list" class="monitoring-trend-list"></ol>
-          <p id="monitoring-trend-empty" class="runtime-scan-note">暂无趋势数据</p>
-          <p id="snapshot-error" class="dialog-error" role="status" hidden></p>
-        </section>
         <div class="route-strip" aria-label="当前调用组与顺序" hidden>
-          <span class="route-label">调用顺序</span>
+          <span class="route-label"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 6H15a3 3 0 0 1 0 6H9a3 3 0 0 0 0 6h7.5"/></svg>调用顺序</span>
           <div id="route-order" class="route-order"></div>
         </div>
         <p id="monitor-empty" class="monitor-group-empty">当前平台暂无调用组账号</p>
@@ -133,25 +151,156 @@
         </template>
       </section>
 
+      <section class="view" id="view-groups" aria-labelledby="groups-heading">
+        <div class="view-heading">
+          <div><h2 id="groups-heading">账号管理</h2><p>拖动账号可调整分组。新账号默认进入临时组。</p></div>
+          <div class="group-view-actions">
+            <div id="add-account-form" class="add-account-form">
+              <label class="sr-only" for="new-account-id">账号 ID</label>
+              <input id="new-account-id" name="account_id" inputmode="numeric" pattern="[0-9]+" placeholder="输入账号 ID" aria-describedby="add-account-error" disabled>
+              <button class="button primary" id="add-account-button" type="button" disabled>添加到临时组</button>
+              <button class="button" id="batch-add" type="button" aria-haspopup="dialog" disabled>批量添加</button>
+            </div>
+          </div>
+        </div>
+        <p class="inline-error" id="add-account-error" role="status" hidden></p>
+
+        <div class="account-tools" role="group" aria-label="账号筛选与批量管理">
+          <div class="account-filters">
+            <label class="account-search-field">
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+              <input id="account-search" type="search" maxlength="180" placeholder="搜索 ID、名称或上游地址" aria-label="搜索当前平台的账号">
+            </label>
+            <select id="account-filter" aria-label="筛选账号状态">
+              <option value="">全部状态</option><option value="attention">异常或采集失败</option>
+              <option value="maintenance">维护中</option><option value="fallback">有托底资格</option><option value="manual">人工变更</option>
+            </select>
+            <div class="sort-control">
+              <select id="sort-direction" aria-label="组内倍率排序方向"><option value="asc">倍率从低到高</option><option value="desc">倍率从高到低</option></select>
+            </div>
+            <button id="clear-account-filter" class="button" type="button" hidden>重置筛选</button>
+          </div>
+          <div class="account-selection">
+            <span id="account-matches" class="account-matches" role="status"></span>
+            <label class="check-line"><input id="account-select-all" aria-label="全选筛选结果" type="checkbox" disabled>全选结果</label>
+            <button id="batch-edit" class="button" type="button" aria-haspopup="dialog" disabled>批量编辑</button>
+          </div>
+        </div>
+        <p id="account-no-matches" hidden>没有符合条件的账号，请调整搜索词或筛选状态。</p>
+        <div id="groups-list" class="groups-list" aria-live="polite"></div>
+      </section>
+
+      <section class="view" id="view-statistics" aria-labelledby="statistics-heading">
+        <div class="view-heading">
+          <div><h2 id="statistics-heading">用量统计</h2><p>仅统计各平台已保存的监控账号，不代表全站账单。按宿主自然日计算，含今天。</p></div>
+        </div>
+        <div class="statistics-panel">
+          <div class="statistics-toolbar">
+            <div id="statistics-groups" role="group" aria-label="统计维度">
+              <button type="button" data-dimension="accounts" aria-pressed="true">按账号</button>
+              <button type="button" data-dimension="platforms" aria-pressed="false">按平台</button>
+              <button type="button" data-dimension="models" aria-pressed="false">按请求模型</button>
+              <button type="button" data-dimension="daily" aria-pressed="false">每日趋势</button>
+              <button type="button" data-dimension="stability" aria-pressed="false">稳定性排行</button>
+            </div>
+            <div class="button-group">
+              <select id="statistics-days" aria-label="统计周期">
+                <option value="1">今日</option><option value="7" selected>近 7 天</option><option value="30">近 30 天</option>
+              </select>
+              <button id="statistics-query" class="button primary" type="button" aria-controls="statistics-report" aria-describedby="statistics-status" disabled>查询</button>
+            </div>
+          </div>
+          <div class="statistics-context">
+            <svg class="statistics-mark" aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M4 4v16h16M9 15v-5m5 5V5m5 10v-3"/></svg>
+            <div><h3 id="statistics-title">账号用量明细</h3><p id="statistics-status" role="status" aria-live="polite">请先保存管理连接和账号，确认运行实例在线。</p></div>
+            <button class="button" id="statistics-copy" type="button" aria-controls="statistics-csv" hidden>复制当前表 CSV</button>
+          </div>
+          <div id="statistics-report" hidden>
+            <p id="statistics-warnings" hidden></p>
+            <dl id="statistics-summary" aria-label="全部监控账号汇总"></dl>
+            <p id="statistics-copy-status" role="status" hidden></p>
+            <textarea id="statistics-csv" aria-label="当前表 CSV 全文" rows="4" wrap="off" readonly hidden></textarea>
+            <p id="statistics-note"></p>
+            <div class="event-table-frame" id="statistics-frame" role="region" tabindex="0" aria-label="统计明细">
+              <table id="statistics-table" aria-describedby="statistics-note"></table>
+            </div>
+            <p id="statistics-empty" hidden>该维度暂无可用数据。</p>
+            <p class="statistics-help">费用以美元计。参考费用和实际扣费受倍率影响，无法据此推算缓存节省金额。缓存占比按缓存读取量占全部输入量计算，含缓存写入。缺失指标显示为“未知”。</p>
+          </div>
+        </div>
+      </section>
+
       <section class="view" id="view-rules" aria-labelledby="rules-heading">
-        <div class="view-heading"><div><h2 id="rules-heading">分组监控规则</h2><p>各平台可独立配置质量等级与托底次数。常用组不执行质量停用。</p></div><span class="runtime-pill" id="rules-platform">五组独立设置</span></div>
-        <p class="rules-sampling-note">默认只采集输入上下文 ≥ 40K Token 的请求。每账号每 20 次有效调用组成一个不重叠窗口，窗口最长持续 30 分钟，超时重新累计。小请求与容量未知请求另计剔除数。窗口质量按逐条分档统计，默认至少 16/20 次达到所在等级或更高。普通组默认连续 2 个异常窗口后停用，恢复试运行需通过 1 个达到“一般”或以上的完整窗口。</p>
-        <section class="rule-section quality-grade-rules" aria-labelledby="quality-grade-rules-heading">
-          <div class="rule-section-head"><div><h3 id="quality-grade-rules-heading">质量等级阈值</h3><p>适用于当前选择的平台。缓存和首字须同时达标。</p></div></div>
-          <div id="quality-grade-fields"></div>
-          <div class="setting-row setting-row-input"><div><strong>托底次数上限</strong><span>当前平台每个监控会话的最大尝试次数，0 表示停用。</span></div><div class="unit-input"><input id="platform-fallback-limit" aria-label="托底次数上限" type="number" min="0" max="2" step="1" value="2"><span>次</span></div></div>
+        <div class="view-heading"><div><h2 id="rules-heading">分组监控规则</h2><p>按平台设置调度策略、质量等级和分组阈值。</p></div><span class="runtime-pill" id="rules-platform">五组独立设置</span></div>
+        <p class="rules-sampling-note">默认采集输入上下文 ≥ 40K Token 的请求。每账号每 20 次有效调用为一个窗口，最长 30 分钟。按逐条分档统计，至少 16/20 次达到所在等级或更高。</p>
+        <details class="rule-section" id="rule-replay">
+          <summary>
+            <svg class="replay-mark" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11a9 9 0 1 1 2.2 7M3 5v6h6M12 7v5l3 2"/></svg>
+            <span class="replay-heading"><strong>历史规则对比</strong><span class="replay-mode">只读试算</span><span id="replay-summary" role="status">记录首个完整窗口后，可对比规则调整前后的判定。</span></span>
+            <span class="replay-action" aria-hidden="true"><span>展开对比</span><span>收起对比</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
+          </summary>
+          <div class="replay-body">
+            <p>比较各平台普通组账号最近 3 个已完成窗口。基准为每窗至少 16/20 次达到“一般”或以上，异常与恢复窗口数沿用已保存的设置。</p>
+            <div class="replay-settings">
+              <label>模拟合格次数<select id="replay-minimum"></select></label>
+              <label>连续异常窗口<select id="replay-trigger"><option value="0">沿用各组设置</option><option value="2">2 个</option><option value="3">3 个</option></select></label>
+              <label>连续恢复窗口<select id="replay-recovery"><option value="0">沿用各平台设置</option><option value="1">1 个</option><option value="2">2 个</option><option value="3">3 个</option></select></label>
+              <label>显示账号<select id="replay-filter"><option value="all">全部</option><option value="changed">仅判定变化</option></select></label>
+            </div>
+            <p>仅使用已记录的分档计数。连续计数从最早展示的窗口开始，遇到待评估窗口归零。试算不会保存配置、执行调度或重算缓存、首字和倍率。</p>
+            <div id="replay-results" role="region" aria-label="历史判定对比" tabindex="0"></div>
+          </div>
+        </details>
+        <div class="platform-rule-panels">
+        <section class="rule-section scheduling-rules" aria-labelledby="scheduling-rules-heading">
+          <div class="rule-section-head"><div><h3 id="scheduling-rules-heading">平台调度策略</h3><p>常用组独立调用，其余四组按顺序参与调度。</p></div></div>
+          <div class="scheduling-fields">
+            <div class="setting-row"><div><strong>优先组选择方式</strong><span>按组可设低倍率独占，评分限优先组。</span></div><select id="scheduling-strategy" aria-label="优先组选择方式"><option value="group">按组调度</option><option value="score">综合评分</option></select></div>
+            <div class="setting-row"><div><strong>最低可用账号数</strong><span>2 个起补位，不计常用组和试运行账号。</span></div><div class="unit-input"><input id="scheduling-minimum-available" aria-label="最低可用账号数" type="number" min="1" max="10" step="1" value="1"><span>个</span></div></div>
+            <div class="setting-row"><div><strong>切换确认轮数</strong><span>当前账号仍合格时，新候选需连续领先。</span></div><div class="unit-input"><input id="scheduling-switch-rounds" aria-label="切换确认轮数" type="number" min="1" max="5" step="1" value="1"><span>轮</span></div></div>
+            <div class="setting-row"><div><strong>恢复合格窗口数</strong><span>试运行需连续达到“一般”或以上。</span></div><div class="unit-input"><input id="scheduling-recovery-windows" aria-label="恢复合格窗口数" type="number" min="1" max="3" step="1" value="1"><span>个</span></div></div>
+          </div>
+          <p class="rule-footnote" id="scheduling-score-note" hidden>优先组按综合评分择优。缓存比例占 35 分，首字时间占 25 分，倍率占 20 分，最近完整窗口中达到“一般”或以上的请求占比占 20 分。样本不足或窗口未合格时暂不评分。无人可评分时按组调度。</p>
         </section>
-        <div class="rule-layout group-rules-list" id="group-rules-list"></div>
+        <section class="rule-section quality-grade-rules" aria-labelledby="quality-grade-rules-heading">
+          <div class="rule-section-head"><div><h3 id="quality-grade-rules-heading">质量等级阈值</h3><p>缓存比例和首字时间须同时达标，按最高合格等级统计。</p></div></div>
+          <div class="grade-field-head" aria-hidden="true"><span>质量等级</span><span>缓存下限</span><span>首字上限</span></div>
+          <div id="quality-grade-fields"></div>
+          <div class="setting-row setting-row-input"><div><strong>托底次数上限</strong><span>每个监控会话的尝试上限，设为 0 则停用。</span></div><div class="unit-input"><input id="platform-fallback-limit" aria-label="托底次数上限" type="number" min="0" max="2" step="1" value="2"><span>次</span></div></div>
+        </section>
+        </div>
+        <section class="rule-section group-rules-panel" aria-labelledby="group-rules-heading">
+          <div class="rule-section-head">
+            <div><h3 id="group-rules-heading">分组调用规则</h3><p>常用组独立并行，普通组按顺序回退。临时组不参与调用。</p></div>
+            <div class="flow-steps" id="flow-steps" role="group" aria-label="调用顺序"></div>
+          </div>
+          <div class="group-rule-columns" aria-hidden="true"><span>调用组</span><span>优先级</span><span>最小输入上下文</span><span>窗口最长时长</span><span>倍率上限</span><span>异常停用阈值</span><span>重试基准</span></div>
+          <div class="rule-layout group-rules-list" id="group-rules-list"></div>
+          <details class="group-rule-help">
+            <summary>采样、停用与重试说明</summary>
+            <p>输入、缓存创建与缓存读取的 Token 合计达到门槛才采样。小请求与容量未知请求分别统计。窗口超时未满 20 次则重新累计。</p>
+            <p>普通组启用倍率上限后，超过上限的账号暂停调用。连续异常窗口达到阈值时停用，试运行时需连续通过平台指定的合格窗口数。启动监控后按组同步优先级。</p>
+            <p>优先组采用低倍率独占时，样本不足或最近完整质量窗口异常的账号不能独占。无人符合独占条件时按组调度。</p>
+            <p>常用组不因质量异常停用，遇到限流、过载或临时不可调度时立即尝试恢复。连续重试失败后，间隔从基准值逐次加倍，最长 24 小时。宿主账号错误需人工处理。</p>
+          </details>
+        </section>
         <div class="rule-layout shared-rules">
-          <section class="rule-section">
-            <div class="rule-section-head"><div><h3>采集设置</h3><p>采集间隔和管理连接为插件共用设置。</p></div></div>
+          <section class="rule-section rule-collection">
+            <div class="rule-section-head"><div><h3>采集设置</h3><p>采集间隔和超时时间适用于所有平台。</p></div></div>
             <div class="setting-row setting-row-input"><div><strong>采集间隔</strong><span>后台刷新真实调用指标。</span></div><div class="unit-input"><input id="poll-seconds" type="number" min="15" max="3600" value="60"><span>秒</span></div></div>
             <div class="setting-row setting-row-input"><div><strong>管理请求超时</strong><span>单次管理 API 请求的等待时间。</span></div><div class="unit-input"><input id="timeout-seconds" type="number" min="3" max="120" value="15"><span>秒</span></div></div>
             <div class="setting-row setting-row-input"><div><strong>单账号采集上限</strong><span>账号信息和用量读取共用的时间预算。</span></div><div class="unit-input"><input id="account-collection-seconds" aria-label="单账号采集上限" type="number" min="1" max="120" step="1" value="20"><span>秒</span></div></div>
             <div class="setting-row setting-row-input"><div><strong>整轮采集上限</strong><span>预算用完后跳过剩余账号。</span></div><div class="unit-input"><input id="cycle-collection-seconds" aria-label="整轮采集上限" type="number" min="1" max="600" step="1" value="90"><span>秒</span></div></div>
           </section>
+          <section class="rule-section rule-eviction">
+            <div class="rule-section-head"><div><h3>实时切除</h3><p>所有普通组共用，常用组仅监控。</p></div><label class="check-line"><input id="instant-eviction-enabled" type="checkbox" checked><span>启用</span></label></div>
+            <div class="setting-row setting-row-input"><div><strong>滚动窗口</strong><span>当前采集窗口内按请求顺序检测最近 N 次有效请求。</span></div><div class="unit-input"><input id="instant-eviction-samples" type="number" min="1" max="20" step="1" value="5"><span>次</span></div></div>
+            <div class="setting-row setting-row-input"><div><strong>至少命中</strong><span>小窗口内命中低缓存或长首字的次数。</span></div><div class="unit-input"><input id="instant-eviction-hits" type="number" min="1" max="20" step="1" value="3"><span>次</span></div></div>
+            <div class="setting-row setting-row-input"><div><strong>单次缓存下限</strong><span>实时判断使用的单请求缓存比例门限。</span></div><div class="unit-input"><input id="instant-eviction-cache" type="number" min="0" max="100" step="0.1" value="50"><span>%</span></div></div>
+            <div class="setting-row setting-row-input"><div><strong>单次首字时间门限</strong><span>仅用于实时切除，与质量等级阈值独立。</span></div><div class="unit-input"><input id="instant-eviction-ttft" type="number" min="0.001" max="3600" step="0.001" value="60"><span>秒</span></div></div>
+          </section>
           <section class="rule-section feishu-notifications" aria-labelledby="feishu-heading">
-            <div class="rule-section-head"><div><h3 id="feishu-heading">飞书通知</h3><p>应用机器人在账号异常、托底、连续 3 轮采集失败或宿主 KV 不可用时发送告警。</p></div><label class="check-line"><input id="feishu-notify-enabled" type="checkbox" aria-label="启用飞书通知"><span>启用</span></label></div>
+            <div class="rule-section-head"><div><h3 id="feishu-heading">飞书通知</h3><p>应用机器人在账号异常、启用托底、连续 3 轮采集失败或宿主 KV 不可用时告警。</p></div><label class="check-line"><input id="feishu-notify-enabled" type="checkbox" aria-label="启用飞书通知"><span>启用</span></label></div>
             <p id="feishu-migration-note" role="status" hidden>旧版 Webhook 通知已暂停。请填写应用凭据和接收 ID，重新勾选“启用”并保存规则。</p>
             <div class="feishu-fields">
               <label class="field"><span>App ID</span><input id="feishu-app-id" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="cli_…" aria-describedby="feishu-app-hint"></label>
@@ -161,62 +310,82 @@
               <label class="field"><span>接收 ID</span><input id="feishu-receive-id" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="oc_…" aria-describedby="feishu-receive-hint"></label>
               <p id="feishu-receive-hint" class="field-help">请先将应用机器人加入目标群聊，再填写以 oc_ 开头的群 ID。</p>
             </div>
-            <div class="setting-row setting-row-input"><div><strong>相同告警冷却</strong></div><div class="unit-input"><input id="feishu-cooldown-seconds" aria-label="相同告警冷却" type="number" min="30" max="86400" step="1" value="300"><span>秒</span></div></div>
+            <div class="feishu-fields feishu-options" role="group" aria-labelledby="feishu-options-label">
+              <div class="feishu-options-head"><strong id="feishu-options-label">附加通知</strong><span>启用通知并启动监控后生效</span></div>
+              <label class="check-line"><input id="feishu-notify-recovery" type="checkbox"><span>异常恢复</span></label>
+              <label class="check-line"><input id="feishu-notify-switch" type="checkbox"><span>主调度切换</span></label>
+              <label class="check-line"><input id="feishu-notify-unavailable" type="checkbox"><span>平台无可用账号</span></label>
+              <label class="check-line"><input id="feishu-daily-summary" type="checkbox"><span>每日运行汇总</span></label>
+            </div>
+            <div class="feishu-timing">
+              <label>相同告警冷却<span class="unit-input"><input id="feishu-cooldown-seconds" aria-label="相同告警冷却" type="number" min="30" max="86400" step="1" value="300"><span>秒</span></span></label>
+              <label>汇总时间<span class="unit-input"><input id="feishu-summary-hour" aria-label="每日汇总小时（北京时间）" aria-describedby="feishu-hour-hint" type="number" min="0" max="23" step="1" value="9" disabled><span>时</span></span></label>
+              <p id="feishu-hour-hint" class="field-help">按北京时间，在该时刻后的首轮完整采集结束时汇总近 24 小时的运行情况。</p>
+            </div>
+            <div class="setting-row feishu-test">
+              <div>
+                <strong id="feishu-test-target">尚未保存接收对象</strong>
+                <span id="feishu-test-hint">仅向已保存的接收对象发送一条测试消息。</span>
+                <span id="feishu-test-status" role="status"></span>
+              </div>
+              <button id="feishu-test-send" type="button" class="button" aria-describedby="feishu-test-target feishu-test-hint" disabled>发送测试消息</button>
+            </div>
           </section>
-          <section class="rule-section">
-            <div class="rule-section-head"><div><h3>实时切除</h3><p>所有普通调度组共用；常用组仅监控，不执行实时切除。</p></div><label class="check-line"><input id="instant-eviction-enabled" type="checkbox" checked><span>启用</span></label></div>
-            <div class="setting-row setting-row-input"><div><strong>滚动窗口</strong><span>当前采集窗口内按请求顺序检测最近 N 次有效请求。</span></div><div class="unit-input"><input id="instant-eviction-samples" type="number" min="1" max="20" step="1" value="5"><span>次</span></div></div>
-            <div class="setting-row setting-row-input"><div><strong>至少命中</strong><span>小窗口内命中低缓存或长首字的次数。</span></div><div class="unit-input"><input id="instant-eviction-hits" type="number" min="1" max="20" step="1" value="3"><span>次</span></div></div>
-            <div class="setting-row setting-row-input"><div><strong>单次缓存下限</strong><span>实时判断使用的单请求缓存比例门限。</span></div><div class="unit-input"><input id="instant-eviction-cache" type="number" min="0" max="100" step="0.1" value="50"><span>%</span></div></div>
-            <div class="setting-row setting-row-input"><div><strong>单次首字时间门限</strong><span>仅用于实时切除，与质量等级阈值独立。</span></div><div class="unit-input"><input id="instant-eviction-ttft" type="number" min="0.001" max="3600" step="0.001" value="60"><span>秒</span></div></div>
-          </section>
-          <section class="rule-section"><div class="rule-section-head"><div><h3>调用顺序</h3><p>常用组独立并行；普通组按优先组 → 次选组 → 待选组 → 备用组依次回退。</p></div></div><div class="flow-steps" id="flow-steps"></div><p class="rule-footnote">临时组不参与调用。启动监控后，同步各组优先级并自动管理调度。</p></section>
         </div>
-        <p class="rules-sampling-note rule-customized-note">绿色参数表示与默认设置不同；恢复默认后请保存规则。</p>
-        <div class="preview-actions"><p id="save-message" role="status">保存当前平台规则及通用采集和告警设置。</p><div class="rule-actions"><button id="reset-rules" type="button" class="button" title="恢复当前平台分组规则、质量等级与托底次数，保存后生效">恢复默认设置</button><button id="save-rules" type="button" class="button primary">保存规则</button></div></div>
+        <p class="rules-sampling-note rule-customized-note">绿色字段表示已修改默认值。恢复默认设置后，需保存规则才会生效。</p>
+        <div class="preview-actions"><p id="save-message" role="status">保存当前平台规则及通用采集和告警设置。</p><div class="rule-actions"><button id="reset-rules" type="button" class="button" title="恢复当前平台调度策略、分组规则、质量等级与托底次数，保存后生效">恢复默认设置</button><button id="save-rules" type="button" class="button primary">保存规则</button></div></div>
       </section>
 
       <section class="view" id="view-connection" aria-labelledby="connection-heading">
-        <div class="view-heading"><div><h2 id="connection-heading">管理连接与运行状态</h2><p>管理 API 连接用于读取账号、用量和执行账号状态管理。</p></div></div>
+        <div class="view-heading"><div><h2 id="connection-heading">管理连接与运行状态</h2><p>通过管理 API 读取账号和用量，执行调度变更。</p></div></div>
         <div class="connection-layout">
           <section class="rule-section">
-            <div class="rule-section-head"><div><h3>管理连接</h3><p>凭证只在插件配置中维护。</p></div><span class="connection-badge">未连接</span></div>
+            <div class="rule-section-head"><h3>管理连接</h3><span class="connection-badge" id="connection-state">待加载</span></div>
             <div class="connection-fields">
               <label class="field-label" for="admin-url">管理 API 地址</label>
-              <input id="admin-url" type="url" placeholder="http://127.0.0.1:8080" autocomplete="url">
-              <p class="field-help">地址必须能从插件运行环境访问。Docker 部署请使用容器网络内可达的地址。</p>
+              <input id="admin-url" type="url" placeholder="http://127.0.0.1:8080" autocomplete="url" aria-describedby="connection-address-help">
+              <p class="field-help" id="connection-address-help">请填写插件可访问的地址。使用 Docker 部署时，请确认容器内能访问该地址。</p>
               <label class="field-label" for="admin-api-key">管理 API 密钥</label>
               <input id="admin-api-key" type="password" placeholder="填写管理 API 密钥" autocomplete="new-password">
-            <div class="connection-actions"><span id="connection-message" role="status">等待宿主连接。</span><div class="button-group"><button id="test-connection" type="button" class="button">测试连接</button><button id="save-config" type="button" class="button primary">保存配置</button></div></div>
+              <p class="field-help" id="connection-test-help">密钥保存在插件配置中。测试连接会先保存当前配置。</p>
+              <div class="connection-actions">
+                <span id="connection-message" role="status">等待宿主连接。</span>
+                <div class="button-group"><button id="test-connection" type="button" class="button" aria-describedby="connection-test-help">测试连接</button><button id="save-config" type="button" class="button primary">保存配置</button></div>
+              </div>
             </div>
           </section>
           <section class="rule-section runtime-section">
-            <div class="rule-section-head"><div><h3>运行状态</h3><p>采集状态与自动管理状态。</p></div><span class="runtime-pill">插件</span></div>
+            <div class="rule-section-head"><h3>运行状态</h3><span class="runtime-pill" id="runtime-mode" aria-label="运行模式">未连接</span></div>
             <dl class="runtime-grid">
-              <div><dt>运行模式</dt><dd id="runtime-mode">未连接</dd></div>
-              <div><dt>恢复记录存储</dt><dd id="runtime-storage">—</dd></div>
-              <div><dt>插件版本</dt><dd id="runtime-version">0.1.7</dd></div>
+              <div><dt>当前平台</dt><dd id="runtime-platform">—</dd></div>
+              <div><dt>插件版本</dt><dd id="runtime-version">0.1.8</dd></div>
               <div><dt>最近采集</dt><dd id="runtime-last-poll">—</dd></div>
               <div><dt>下次采集</dt><dd id="runtime-next-poll">—</dd></div>
-              <div><dt>最近一轮</dt><dd id="runtime-collection">—</dd></div>
-              <div><dt>飞书通知</dt><dd id="runtime-feishu-delivery">—</dd></div>
-              <div><dt>当前平台</dt><dd id="runtime-platform">—</dd></div>
+              <div class="runtime-wide"><dt>最近一轮</dt><dd id="runtime-collection">—</dd></div>
+              <div class="runtime-wide"><dt>飞书通知</dt><dd id="runtime-feishu-delivery">—</dd></div>
             </dl>
-            <div class="runtime-footer"><span>监控账号</span><strong id="runtime-account-count">0</strong><span>自动管理</span><strong id="runtime-automation-state">未启用</strong></div>
+            <dl class="runtime-footer">
+              <div><dt>监控账号</dt><dd id="runtime-account-count">0</dd></div>
+              <div><dt>自动管理</dt><dd id="runtime-automation-state">未启用</dd></div>
+              <div><dt>恢复记录存储</dt><dd id="runtime-storage">—</dd></div>
+            </dl>
           </section>
         </div>
       </section>
 
       <section class="view" id="view-events" aria-labelledby="events-heading">
-        <div class="view-heading"><div><h2 id="events-heading">操作记录</h2><p>自动管理、恢复和人工变更检测记录。</p></div><div class="event-heading-actions"><span class="runtime-pill">最近 300 条</span><button class="button event-clear-button" id="event-clear" type="button" disabled>清空记录</button></div></div>
+        <div class="view-heading">
+          <div><h2 id="events-heading">操作记录</h2><p>保留最近 300 条自动管理、恢复和人工变更记录。</p></div>
+          <div class="event-heading-actions"><span class="runtime-pill" id="event-count" role="status">共 0 条</span><button class="button event-clear-button" id="event-clear" type="button" disabled>清空记录</button></div>
+        </div>
         <div class="event-filters" role="search" aria-label="筛选操作记录">
           <label>账号<select id="event-account-filter"><option value="">全部账号</option></select></label>
           <label>类型<select id="event-category-filter"><option value="">全部类型</option><option value="scheduling">调度</option><option value="recovery">恢复</option><option value="manual">人工处理</option><option value="configuration">配置</option><option value="state">状态</option></select></label>
-          <label>关键词<input id="event-keyword-filter" type="search" maxlength="100" placeholder="操作或结果"></label>
+          <label>关键词<input id="event-keyword-filter" type="search" maxlength="100" placeholder="搜索操作或结果"></label>
           <button class="button" id="event-filter-reset" type="button">重置筛选</button>
         </div>
         <div class="event-table-frame">
-          <table class="event-table">
+          <table class="event-table" aria-label="操作记录">
             <thead><tr><th scope="col">时间</th><th scope="col">账号</th><th scope="col">操作</th><th scope="col">结果</th></tr></thead>
             <tbody id="event-rows"></tbody>
           </table>
@@ -230,9 +399,9 @@
       </section>
 
       <section class="view" id="view-audit" aria-labelledby="audit-heading">
-        <div class="view-heading"><div><h2 id="audit-heading">配置审计</h2><p>最近 50 次配置变更。</p></div><span class="runtime-pill">只读记录</span></div>
+        <div class="view-heading"><div><h2 id="audit-heading">配置审计</h2><p>查看最近 50 次配置变更的执行节点和修改前后的值。</p></div><span class="runtime-pill">只读记录</span></div>
         <div class="audit-list" id="audit-list"></div>
-        <div class="empty-state" id="audit-empty"><strong>暂无配置变更</strong><span>保存配置后，修改前后的值会显示在这里。</span></div>
+        <div class="empty-state" id="audit-empty"><strong>暂无配置变更</strong><span>修改并保存配置后可查看记录。</span></div>
       </section>
 
       <footer class="footer-line"><span>仅管理显式添加的 API Key 账号；通过管理 API 读取与执行。</span><a href="#top">返回页面顶部</a></footer>
@@ -250,17 +419,87 @@
   <input id="action" type="hidden" value="deprioritize">
   <input id="priority-penalty" type="hidden" value="10">
 
-  <dialog id="account-dialog" class="account-dialog">
+  <dialog id="update-dialog" class="account-dialog" aria-labelledby="update-title">
+    <section class="runtime-detail-panel">
+      <div class="dialog-head"><h2 id="update-title">检查更新</h2><button class="icon-close" id="close-update" type="button" aria-label="关闭">×</button></div>
+      <dl class="update-versions">
+        <div><dt>当前版本</dt><dd id="update-current">—</dd></div>
+        <div><dt>最新正式版</dt><dd id="update-latest">—</dd></div>
+      </dl>
+      <p id="update-status" role="status"></p>
+      <div id="update-result" hidden>
+        <h3 id="update-notes-heading">正式版更新说明 <span id="update-published"></span></h3>
+        <div id="update-notes" tabindex="0" role="region" aria-labelledby="update-notes-heading"></div>
+        <div class="update-link">
+          <label for="update-release-url">发布页面</label>
+          <input id="update-release-url" readonly>
+          <button class="button" id="copy-update-release" type="button" aria-label="复制发布页地址">复制</button>
+        </div>
+        <div class="update-link" id="update-download">
+          <label for="update-download-url">安装包</label>
+          <input id="update-download-url" readonly>
+          <button class="button" id="copy-update-download" type="button" aria-label="复制安装包地址">复制</button>
+        </div>
+        <p id="update-copy-status" role="status"></p>
+        <p id="update-guide">请在浏览器中打开复制的地址，下载新版并保留旧安装包。先在宿主中停用插件，再上传同 ID 的签名包并重新启用。<strong>请勿卸载插件，以免丢失配置。</strong></p>
+      </div>
+      <div class="dialog-actions"><button class="button primary" type="button" id="update-retry">再次检查</button></div>
+    </section>
+  </dialog>
+  <dialog id="batch-dialog" class="account-dialog" aria-labelledby="batch-title">
+    <form id="batch-form" novalidate>
+      <div class="dialog-head"><h2 id="batch-title">批量添加</h2><button class="icon-close" type="button" data-close-batch aria-label="关闭">×</button></div>
+      <section id="batch-add-fields">
+        <label class="field-label" for="batch-ids">账号 ID</label>
+        <textarea id="batch-ids" rows="5" maxlength="10000" placeholder="每行一个 ID，或用空格、逗号分隔"></textarea>
+        <p id="batch-id-summary" class="account-edit-note" role="status"></p>
+      </section>
+      <section id="batch-edit-fields" hidden>
+        <p id="batch-selection" class="account-edit-note"></p>
+        <div class="account-fields">
+          <div><label class="field-label" for="batch-group">调用分组</label><select id="batch-group"></select></div>
+          <div><label class="field-label" for="batch-rate">倍率方式</label>
+            <select id="batch-rate"><option value="">保持不变</option><option value="upstream">读取上游倍率</option><option value="fixed">使用固定倍率</option></select>
+          </div>
+          <div class="unit-input fixed-rate-input" id="batch-rate-field" hidden><label for="batch-fixed-rate">固定倍率</label><input id="batch-fixed-rate" type="number" aria-label="批量固定倍率" min="0" max="1000000" step="any" placeholder="填写固定倍率"><span>×</span></div>
+          <div><label class="field-label" for="batch-fallback">托底资格</label>
+            <select id="batch-fallback"><option value="">保持不变</option><option value="yes">允许托底</option><option value="no">取消托底</option></select>
+          </div>
+          <div><label class="field-label" for="batch-maintenance">维护暂停</label>
+            <select id="batch-maintenance"><option value="">保持不变</option><option value="set">暂停到指定时间</option><option value="clear">提前结束维护</option></select>
+          </div>
+        </div>
+        <input class="maintenance-time" id="batch-until" type="datetime-local" aria-label="批量维护截止时间（本地时间）" hidden>
+      </section>
+      <p id="batch-error" class="dialog-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button class="button" type="button" data-close-batch>取消</button><button class="button primary" id="batch-preview" type="button">预览变更</button></div>
+    </form>
+  </dialog>
+  <dialog id="account-impact-dialog" class="account-dialog" aria-labelledby="account-impact-title">
+    <form>
+      <div class="dialog-head"><h2 id="account-impact-title">确认账号变更</h2><button type="button" value="cancel" class="icon-close" aria-label="关闭">×</button></div>
+      <p id="account-impact-warning" class="account-edit-note"></p>
+      <ul id="account-impact-list"></ul>
+      <div class="dialog-actions"><button class="button" id="cancel-account-impact" type="button" value="cancel">取消</button><button class="button primary" type="button" id="confirm-account-impact" value="confirm">确认保存</button></div>
+    </form>
+  </dialog>
+  <dialog id="account-dialog" class="account-dialog" aria-labelledby="dialog-title">
     <form id="account-edit-form" novalidate>
-      <div class="dialog-head"><div><div class="eyebrow">账号信息</div><h2 id="dialog-title">编辑账号</h2></div><button class="icon-close" type="button" data-close-dialog aria-label="关闭">×</button></div>
+      <div class="dialog-head"><h2 id="dialog-title">编辑账号</h2><button class="icon-close" type="button" data-close-dialog aria-label="关闭">×</button></div>
       <div class="identity-block"><div class="avatar-mark" id="dialog-avatar">A</div><div><strong id="dialog-name"></strong><span id="dialog-meta"></span></div><span class="status-pill" id="dialog-status"></span></div>
-      <label class="field-label" for="edit-group">调用分组</label>
-      <select id="edit-group" name="group_id"></select>
-      <label class="check-line account-fallback-option"><input id="edit-fallback" type="checkbox"><span><strong>托底资格</strong><small>保留日常调度资格。普通调度全部不可用时，每个平台按组优先级、组内账号优先级和账号 ID 依次试运行，最多设置 2 个。首个失败进入退避后才尝试第二个。</small></span></label>
+      <div class="account-fields">
+        <div><label class="field-label" for="edit-group">调用分组</label><select id="edit-group" name="group_id"></select></div>
+        <div><label class="field-label" for="edit-maintenance">维护暂停</label>
+          <select id="edit-maintenance"><option value="">保持不变</option><option value="set">暂停到指定时间</option><option value="clear">提前结束维护</option></select>
+        </div>
+      </div>
+      <input class="maintenance-time" id="edit-until" type="datetime-local" aria-label="维护截止时间（本地时间）" hidden>
+      <p id="edit-maintenance-note" class="account-edit-note"></p>
+      <label class="check-line account-fallback-option"><input id="edit-fallback" type="checkbox"><span><strong>允许托底</strong><small>每个平台最多 2 个。日常调度不变，普通组全部不可用时按优先级依次试运行。</small></span></label>
       <fieldset class="rate-fieldset"><legend>倍率方式</legend>
         <label class="radio-option"><input type="radio" name="rate_mode" value="upstream"><span><strong>读取上游倍率</strong><small id="dialog-upstream">当前上游倍率：—</small></span></label>
         <label class="radio-option"><input type="radio" name="rate_mode" value="fixed"><span><strong>使用固定倍率</strong><small>手动设置并使用此倍率</small></span></label>
-        <div class="unit-input fixed-rate-input"><input id="edit-fixed-rate" aria-label="固定倍率" type="number" min="0" max="1000000" step="0.01" placeholder="填写固定倍率"><span>×</span></div>
+        <div class="unit-input fixed-rate-input"><label for="edit-fixed-rate">固定倍率</label><input id="edit-fixed-rate" aria-label="固定倍率" type="number" min="0" max="1000000" step="0.01" placeholder="填写固定倍率"><span>×</span></div>
         <p class="dialog-error" id="edit-rate-error" role="status" hidden>选择固定倍率时，必须填写有效倍率。</p>
       </fieldset>
       <div class="dialog-actions"><button class="button" type="button" data-close-dialog>取消</button><button class="button primary" id="edit-save-button" type="button">保存修改</button></div>
@@ -268,31 +507,51 @@
   </dialog>
   <dialog id="account-request-dialog" class="account-dialog" aria-labelledby="account-request-title">
     <section class="runtime-detail-panel">
-      <div class="dialog-head"><h2 id="account-request-title">账号请求</h2><button class="icon-close" id="close-account-request" type="button" aria-label="关闭">×</button></div>
+      <div class="dialog-head">
+        <h2 id="account-request-title"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 3 10l7 3 3 7 8-17ZM10 13 21 3"/></svg>账号请求</h2>
+        <button class="icon-close" id="close-account-request" type="button" aria-label="关闭">×</button>
+      </div>
       <label class="field-label" for="request-account-select">API Key 账号</label>
-      <select id="request-account-select" autofocus></select>
+      <select id="request-account-select"></select>
       <div id="account-request-slot"></div>
     </section>
   </dialog>
   <dialog id="runtime-detail-dialog" class="account-dialog runtime-detail-dialog" aria-labelledby="runtime-detail-title">
     <section class="runtime-detail-panel">
-      <div class="dialog-head"><div><div class="eyebrow">运行详情</div><h2 id="runtime-detail-title">账号运行状态</h2></div><button class="icon-close" type="button" data-close-runtime aria-label="关闭">×</button></div>
-      <div class="identity-block"><div class="avatar-mark" id="runtime-detail-avatar">A</div><div><strong id="runtime-detail-name"></strong><span id="runtime-detail-meta"></span></div><span class="runtime-detail-status" id="runtime-detail-status"></span></div>
-      <dl class="runtime-detail-grid">
-        <div><dt>所属调用组</dt><dd id="runtime-detail-group"></dd></div>
-        <div><dt>上次窗口质量</dt><dd><span id="runtime-detail-quality-grade" class="quality-grade pending"></span><p id="runtime-detail-quality-basis" class="quality-grade-basis"></p></dd></div>
-        <div><dt>宿主可调用性</dt><dd id="runtime-detail-host"></dd></div>
-        <div><dt>账号地址</dt><dd><a id="runtime-detail-base-url" class="base-url-link" target="_blank" rel="noopener noreferrer"></a></dd></div>
-        <div><dt>当前倍率</dt><dd id="runtime-detail-rate"></dd></div>
-        <div><dt>当前 / 配置优先级</dt><dd id="runtime-detail-priority"></dd></div>
-        <div><dt>当前采样</dt><dd id="runtime-detail-sampling"></dd></div>
-        <div><dt>缓存样本</dt><dd id="runtime-detail-cache"></dd></div>
-        <div><dt>首字时间样本</dt><dd id="runtime-detail-ttft"></dd></div>
-        <div><dt>采样门槛</dt><dd id="runtime-detail-filter"></dd></div>
-        <div hidden><dt>恢复阶段</dt><dd id="runtime-detail-recovery"></dd></div>
-        <div><dt>用量错误统计</dt><dd id="runtime-detail-error-requests"></dd></div>
-        <div><dt>恢复失败分类</dt><dd id="runtime-detail-recovery-failure"></dd></div>
-      </dl>
+      <div class="dialog-head">
+        <div class="identity-block">
+          <div class="avatar-mark" id="runtime-detail-avatar" aria-hidden="true">A</div>
+          <div><h2 id="runtime-detail-title"><strong id="runtime-detail-name"></strong> · 运行详情</h2><span id="runtime-detail-meta"></span></div>
+          <span class="runtime-detail-status" id="runtime-detail-status"></span>
+        </div>
+        <button class="icon-close" type="button" data-close-runtime aria-label="关闭">×</button>
+        <nav class="detail-jumps" aria-label="定位账号详情">
+          <button type="button" data-detail-target="runtime-detail-overview">概览</button>
+          <button type="button" data-detail-target="runtime-account-request">账号请求</button>
+          <button type="button" data-detail-target="runtime-diagnostics">诊断</button>
+          <button type="button" data-detail-target="runtime-account-history">操作</button>
+          <button type="button" data-detail-target="runtime-quality">采样</button>
+        </nav>
+      </div>
+      <section id="runtime-detail-overview" aria-label="运行概览">
+        <div class="runtime-detail-note"><strong>调度说明</strong><p id="runtime-detail-reason"></p></div>
+        <dl class="runtime-detail-grid">
+          <div><dt>所属调用组</dt><dd id="runtime-detail-group"></dd></div>
+          <div hidden><dt>优先组综合评分</dt><dd id="runtime-detail-score"></dd></div>
+          <div><dt>上次窗口质量</dt><dd><span id="runtime-detail-quality-grade" class="quality-grade pending"></span><p id="runtime-detail-quality-basis" class="quality-grade-basis"></p></dd></div>
+          <div><dt>宿主可调用性</dt><dd id="runtime-detail-host"></dd></div>
+          <div><dt>账号地址</dt><dd><a id="runtime-detail-base-url" class="base-url-link" target="_blank" rel="noopener noreferrer"></a></dd></div>
+          <div><dt>当前倍率</dt><dd id="runtime-detail-rate"></dd></div>
+          <div><dt>当前 / 配置优先级</dt><dd id="runtime-detail-priority"></dd></div>
+          <div><dt>当前采样</dt><dd id="runtime-detail-sampling"></dd></div>
+          <div><dt>缓存样本</dt><dd id="runtime-detail-cache"></dd></div>
+          <div><dt>首字时间样本</dt><dd id="runtime-detail-ttft"></dd></div>
+          <div><dt>采样门槛</dt><dd id="runtime-detail-filter"></dd></div>
+          <div hidden><dt>恢复阶段</dt><dd id="runtime-detail-recovery"></dd></div>
+          <div><dt>用量错误统计</dt><dd id="runtime-detail-error-requests"></dd></div>
+          <div><dt>恢复失败分类</dt><dd id="runtime-detail-recovery-failure"></dd></div>
+        </dl>
+      </section>
       <section class="runtime-account-events" id="runtime-retry-timeline" hidden>
         <h3>退避时间线</h3>
         <ol id="runtime-retry-timeline-list" class="monitoring-timeline-list"></ol>
@@ -312,11 +571,16 @@
           <span class="runtime-scan-note" id="runtime-account-request-state" role="status">未发送</span>
         </div>
         <label class="field-label" for="runtime-account-request-model">模型（可选）</label>
-        <input id="runtime-account-request-model" maxlength="200" placeholder="留空使用该账号首个可用模型">
+        <div class="request-model-controls">
+          <input id="runtime-account-request-model" maxlength="200" placeholder="留空使用该账号首个可用模型">
+          <button class="button" id="request-load-models" type="button">获取模型</button>
+        </div>
+        <select id="request-model-list" aria-label="选择可用模型" hidden></select>
+        <p class="runtime-scan-note" id="request-model-status" role="status" hidden></p>
         <div id="custom-request-options">
           <label class="field-label" for="runtime-account-request-prompt">自定义提示词</label>
           <textarea id="runtime-account-request-prompt" rows="6" maxlength="30000" placeholder="例如：用 HTML 和 CSS 画一只蓝色小鸟，只返回完整的 HTML 文档。"></textarea>
-          <p class="runtime-scan-note">OpenAI 账号仅支持 Chat Completions。返回完整 HTML 后可在下方预览。</p>
+          <p class="runtime-scan-note">OpenAI 账号仅支持 Chat Completions。可查看文本、格式化 JSON 或预览完整 HTML。</p>
         </div>
         <div id="dubias-options" hidden>
           <label class="field-label" for="dubias-samples">检测次数</label>
@@ -327,32 +591,59 @@
           <p class="runtime-scan-note">仅支持 OpenAI Chat Completions 文本模型。Dubias 会自动发送数字问题，在插件本地比对指纹。遇到错误即停止。</p>
         </div>
         <div class="dialog-actions runtime-account-request-actions">
-          <span class="runtime-scan-note">使用宿主保存的账号密钥，每次请求都会消耗额度。</span>
+          <span class="runtime-scan-note">使用宿主保存的账号密钥。获取模型只读取列表，发送请求或检测会消耗额度。</span>
           <button class="button primary" id="runtime-account-request-send" type="button">发送请求</button>
         </div>
         <p class="runtime-scan-note" id="runtime-account-request-error" role="alert" hidden></p>
+        <p class="runtime-scan-note" id="request-metrics" hidden></p>
+        <p class="runtime-scan-note" id="request-notice" hidden></p>
         <section id="dubias-result" aria-label="Dubias 指纹结果" aria-live="polite" hidden>
-          <div class="dubias-result-head"><strong id="dubias-summary"></strong><span id="dubias-confidence"></span></div>
-          <p class="runtime-scan-note" id="dubias-source"></p>
-          <div class="dubias-table-head"><span>候选模型</span><span>匹配分</span></div>
-          <ol id="dubias-matches"></ol>
+          <div class="dubias-reports">
+            <div>
+              <div class="dubias-result-head"><strong id="dubias-summary"></strong><span id="dubias-confidence"></span></div>
+              <p class="runtime-scan-note" id="dubias-source"></p>
+              <div class="dubias-table-head"><span>候选模型</span><span>匹配分</span></div>
+              <ol class="dubias-matches" id="dubias-matches"></ol>
+            </div>
+            <div id="dubias-previous" hidden>
+              <div class="dubias-result-head"><strong id="dubias-previous-summary"></strong><span id="dubias-previous-confidence"></span></div>
+              <p class="runtime-scan-note" id="dubias-previous-source"></p>
+              <div class="dubias-table-head"><span>候选模型</span><span>匹配分</span></div>
+              <ol class="dubias-matches" id="dubias-previous-matches"></ol>
+            </div>
+          </div>
+          <p class="runtime-scan-note" id="dubias-differences" hidden>两次检测的请求模型、样本数或指纹库不同，匹配分不宜直接比较。</p>
           <p class="runtime-scan-note">匹配分用于排序。排名仅限参考库中的模型，不能据此确认实际模型身份。</p>
         </section>
-        <iframe id="runtime-account-request-preview" title="账号返回 HTML 预览" sandbox="allow-scripts" hidden></iframe>
+        <section id="request-output" aria-label="请求结果" hidden>
+          <div class="request-toolbar">
+            <strong id="request-format"></strong>
+            <div class="request-modes" id="request-view-switch" role="group" aria-label="结果视图" hidden>
+              <button type="button" id="request-view-preview" aria-pressed="true">预览</button>
+              <button type="button" id="request-view-raw" aria-pressed="false">原文</button>
+            </div>
+          </div>
+          <pre id="request-output-text" hidden></pre>
+          <pre id="request-output-json" hidden></pre>
+          <iframe id="runtime-account-request-preview" title="账号返回 HTML 预览" sandbox="allow-scripts" hidden></iframe>
+        </section>
       </section>
-      <dl class="runtime-detail-grid" id="runtime-diagnostics" hidden>
-        <div><dt>状态开始时间</dt><dd id="runtime-detail-status-since"></dd></div>
-        <div><dt>失败类型</dt><dd id="runtime-detail-failure-kind"></dd></div>
-        <div><dt>累计故障 / 临时异常</dt><dd id="runtime-detail-failure-counts"></dd></div>
-        <div><dt>恢复尝试 / 失败</dt><dd id="runtime-detail-recovery-counts"></dd></div>
-        <div><dt>最近故障</dt><dd id="runtime-detail-last-failure"></dd></div>
-        <div><dt>最近恢复尝试</dt><dd id="runtime-detail-last-attempt"></dd></div>
-        <div><dt>下次重试</dt><dd id="runtime-detail-next-retry"></dd></div>
-        <div><dt>重试退避等级</dt><dd id="runtime-detail-degradation"></dd></div>
-        <div><dt>试运行开始</dt><dd id="runtime-detail-recovery-start"></dd></div>
-        <div><dt>质量窗口进度</dt><dd id="runtime-detail-quality-windows"></dd></div>
-      </dl>
-      <section class="runtime-account-events" aria-labelledby="runtime-account-events-heading">
+      <section id="runtime-diagnostics" aria-labelledby="runtime-diagnostics-heading" hidden>
+        <h3 id="runtime-diagnostics-heading">故障与恢复</h3>
+        <dl class="runtime-detail-grid">
+          <div><dt>状态开始时间</dt><dd id="runtime-detail-status-since"></dd></div>
+          <div><dt>失败类型</dt><dd id="runtime-detail-failure-kind"></dd></div>
+          <div><dt>累计故障 / 临时异常</dt><dd id="runtime-detail-failure-counts"></dd></div>
+          <div><dt>恢复尝试 / 失败</dt><dd id="runtime-detail-recovery-counts"></dd></div>
+          <div><dt>最近故障</dt><dd id="runtime-detail-last-failure"></dd></div>
+          <div><dt>最近恢复尝试</dt><dd id="runtime-detail-last-attempt"></dd></div>
+          <div><dt>下次重试</dt><dd id="runtime-detail-next-retry"></dd></div>
+          <div><dt>重试退避等级</dt><dd id="runtime-detail-degradation"></dd></div>
+          <div><dt>试运行开始</dt><dd id="runtime-detail-recovery-start"></dd></div>
+          <div><dt>质量窗口进度</dt><dd id="runtime-detail-quality-windows"></dd></div>
+        </dl>
+      </section>
+      <section class="runtime-account-events" id="runtime-account-history" aria-labelledby="runtime-account-events-heading">
         <div class="runtime-account-events-head"><h3 id="runtime-account-events-heading">最近 30 条操作</h3><span id="runtime-account-events-page-label" class="runtime-scan-note"></span></div>
         <ol id="runtime-account-events"></ol>
         <p id="runtime-account-events-empty" class="runtime-scan-note">暂无操作记录</p>
@@ -373,16 +664,16 @@
           <ol id="runtime-quality-current-windows"></ol>
         </details>
       </section>
-      <div class="runtime-detail-note"><strong>状态说明</strong><p id="runtime-detail-reason"></p></div>
       <div class="runtime-detail-note sync-error" id="runtime-sync-error" hidden><strong>采集 / 同步错误</strong><p id="runtime-detail-error"></p></div>
       <div class="dialog-actions"><button class="button" type="button" data-close-runtime>关闭</button></div>
     </section>
   </dialog>
-  <dialog id="delete-account-dialog" class="delete-account-dialog">
+  <dialog id="delete-account-dialog" class="delete-account-dialog" aria-labelledby="delete-account-title">
     <form id="delete-account-form">
       <div class="dialog-head"><div><h2 id="delete-account-title">删除监控账号</h2></div><button class="icon-close" type="button" data-close-delete aria-label="关闭">×</button></div>
-      <p class="delete-account-copy">此操作只会从插件监控列表删除此账号，不会删除 Sub2API 中的源账号。</p>
-      <div class="dialog-actions"><button class="button" type="button" data-close-delete>取消</button><button class="button danger-action" id="delete-account-confirm" type="button">删除账号</button></div>
+      <strong id="delete-account-name"></strong>
+      <p class="delete-account-copy">仅移出插件监控，Sub2API 源账号会保留。</p>
+      <div class="dialog-actions"><button class="button" type="button" data-close-delete>取消</button><button class="button danger-action" id="delete-account-confirm" type="button">移出监控</button></div>
     </form>
   </dialog>
   <dialog id="clear-events-dialog" class="delete-account-dialog">

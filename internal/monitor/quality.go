@@ -94,6 +94,7 @@ func legacyQualityAnchor(r *ActionRecord) string {
 
 func resetQualityProgress(r *ActionRecord) {
 	r.BadWindows, r.GoodWindows = 0, 0
+	r.LastQualifiedRequests = 0
 	r.LastQualityWindow, r.QualityReason = "", ""
 	r.QualityEvaluatedAt = nil
 }
@@ -222,7 +223,7 @@ func qualityGradeLabel(key string) string {
 }
 
 // qualityGrade classifies every request in a complete account window. The
-// averages remain diagnostics only and never determine scheduling.
+// averages do not determine the ordinary group quality grade.
 func qualityGrade(grades config.QualityGrades, window adminapi.QualityWindow) qualityGradeSummary {
 	if grades == (config.QualityGrades{}) {
 		grades = config.DefaultQualityGrades()
@@ -281,7 +282,7 @@ func freshQualityWindow(window adminapi.QualityWindow, after string) bool {
 
 func writeQualityHistory(ctx context.Context, store Store, item *managedAccount, rule config.Rule, now time.Time) {
 	saved := item.history
-	if saved == nil {
+	if saved == nil || item.deferHistory {
 		return
 	}
 	if item.recordResetHistory {
@@ -347,8 +348,9 @@ func evaluateQuality(r *ActionRecord, item *managedAccount, rule config.Rule, no
 		after, r.LastQualityWindow, r.QualityEvaluatedAt = window.LastSample, window.LastSample, &now
 		// A complete account window is the unit of quality and fault
 		// confirmation. Cache and TTFT are evaluated together for this window.
-		bad, known, reason, _ := qualityMeasurement(rule, window)
+		bad, known, reason, summary := qualityMeasurement(rule, window)
 		r.QualityReason = reason
+		r.LastQualifiedRequests = 0
 		switch {
 		case !known:
 			// An unknown completed window cannot continue either streak.
@@ -361,9 +363,10 @@ func evaluateQuality(r *ActionRecord, item *managedAccount, rule config.Rule, no
 			}
 		default:
 			r.BadWindows, r.GoodWindows = 0, r.GoodWindows+1
+			r.LastQualifiedRequests = summary.Excellent + summary.Good + summary.Fair
 		}
 	}
-	return false, recovering && r.GoodWindows >= recoveryWindows(rule)
+	return false, recovering && r.GoodWindows >= max(1, item.recoveryWindows)
 }
 
 func freshInstantEviction(item *managedAccount, rule config.Rule) (sample, reason string, snapshots []QualitySampleSnapshot) {

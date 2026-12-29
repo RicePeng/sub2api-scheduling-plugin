@@ -1079,12 +1079,12 @@ func TestExclusiveExitUsesIndependentCacheAndTTFTThresholds(t *testing.T) {
 		exits       bool
 	}{
 		{"cache_below", .75, 20, true, 500, 20, true},
-		{"ttft_above", .9, 20, true, 1500, 20, false},
-		{"ttft_independent_of_cache", .9, 0, false, 1500, 20, false},
+		{"ttft_above", .9, 20, true, 1500, 20, true},
+		{"ttft_independent_of_cache", .9, 0, false, 1500, 20, true},
 		{"cache_boundary", .8, 20, true, 1000, 20, false},
-		{"cache_sample_shortage", .75, 19, true, 500, 20, false},
-		{"cache_incomplete", .75, 20, false, 500, 20, false},
-		{"ttft_sample_shortage", .9, 20, true, 1500, 19, false},
+		{"cache_sample_shortage", .9, 19, true, 500, 20, true},
+		{"cache_incomplete", .9, 20, false, 500, 20, true},
+		{"ttft_sample_shortage", .9, 20, true, 500, 19, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := account(7, "openai", "apikey", 4, true), account(8, "openai", "apikey", 5, true)
@@ -1106,6 +1106,7 @@ func TestExclusiveExitUsesIndependentCacheAndTTFTThresholds(t *testing.T) {
 				b := qualityWindow(at, 1, "m", "stream", .9)
 				b.AverageFirstTokenMs, b.FirstTokenSamples = ptr(ms), samples
 				setWindowTTFT(&b, int64(ms), samples)
+				w.AverageFirstTokenMs, w.FirstTokenSamples = b.AverageFirstTokenMs, b.FirstTokenSamples
 				if w.CacheRatio != nil {
 					setWindowCache(&b, *w.CacheRatio)
 				}

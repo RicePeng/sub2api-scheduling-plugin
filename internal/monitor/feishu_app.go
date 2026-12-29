@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"sub2api.local/cache-manager/internal/config"
 )
 
 const (
@@ -32,6 +34,30 @@ type feishuResponse struct {
 	Data        struct {
 		MessageID string `json:"message_id"`
 	} `json:"data"`
+}
+
+// TestFeishu uses only the saved destination supplied by the plugin. It neither
+// reads nor changes the automatic notifier's tenant token or alert cooldowns.
+func TestFeishu(ctx context.Context, c config.Config) (string, error) {
+	return testFeishu(ctx, c, nil)
+}
+
+func testFeishu(ctx context.Context, c config.Config, client *http.Client) (string, error) {
+	if c.PreviewMode {
+		return "", errors.New("调度预演期间暂停发送飞书消息")
+	}
+	settings := notificationSettings(c)
+	if settings.appID == "" || settings.appSecret == "" || settings.receiveID == "" {
+		return "", errors.New("请先保存飞书应用凭据和接收 ID")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	// A fresh token means that even a rejected message is never retried.
+	state, message := deliverFeishu(ctx, client, settings, "Sub2API 调度插件测试消息\n应用机器人发送测试，无需处理。", time.Now().UTC(), &feishuToken{})
+	if state != "sent" {
+		return "", errors.New(message)
+	}
+	return "飞书已接受测试消息，请在目标会话中确认", nil
 }
 
 func deliverFeishu(ctx context.Context, client *http.Client, settings feishuSettings, text string, now time.Time, token *feishuToken) (string, string) {

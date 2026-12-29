@@ -83,6 +83,51 @@
   checks.push('live version, monitor CTA, five rule cards and parallel always-on routing');
   await ui.locator('#admin-url').fill('https://admin.example.invalid');
   await ui.locator('#admin-api-key').fill('ui-secret-canary');
+  const updateActions = () => page.evaluate(() => window.mock.requests.filter((r) => r.type === 'config.save' && r.config.update_check));
+  const checkUpdate = async (selector) => {
+    const previous = await page.evaluate(() => window.mock.snapshot.update_check?.token);
+    await ui.locator(selector).click();
+    await page.waitForFunction((token) => window.mock.snapshot.update_check?.token && window.mock.snapshot.update_check.token !== token, previous);
+  };
+  const finishUpdate = async (result) => {
+    await page.evaluate((value) => Object.assign(window.mock.snapshot.update_check, value), result);
+    await page.clock.runFor(1500);
+    await ui.locator('#update-retry:not(:disabled)').waitFor();
+  };
+  const updateStatus = ui.locator('#update-status');
+  const beforeCheck = await saved();
+  assert((await updateActions()).length === 0, 'ordinary status polling never starts an update check');
+  await checkUpdate('#check-update');
+  assert(await ui.locator('#update-retry').isDisabled(), 'a pending check locks retries');
+  await ui.locator('#close-update').click();
+  await ui.locator('#check-update').click();
+  const submittedChecks = await updateActions();
+  const { update_check: checkToken, ...checkConfig } = submittedChecks[0].config;
+  assert(submittedChecks.length === 1 && typeof checkToken === 'string' && checkToken &&
+    JSON.stringify(checkConfig) === JSON.stringify(beforeCheck), 'reopening only resumes the pending check using saved settings');
+  const releaseRoot = 'https://github.com/RicePeng/sub2api-scheduling-plugin/releases';
+  const releaseInfo = { state: 'done', latest_version: '0.1.7', release_url: `${releaseRoot}/tag/v0.1.7`,
+    download_url: `${releaseRoot}/download/v0.1.7/sub2api-scheduling-plugin-0.1.7.s2plugin`,
+    notes: '### 本版变化\n**<b>正式版更新说明</b>** [使用指南](https://example.invalid/guide)' };
+  await finishUpdate({ ...releaseInfo, available: true });
+  assert((await updateStatus.innerText()).includes('发现新版本') && await ui.locator('#update-current').innerText() === 'v0.1.1-test' &&
+    await ui.locator('#update-latest').innerText() === 'v0.1.7' && await ui.locator('#update-notes h4').innerText() === '本版变化' &&
+    await ui.locator('#update-notes p').innerText() === '<b>正式版更新说明</b> 使用指南' &&
+    await ui.locator('#update-notes b, #update-notes a').count() === 0 && await ui.locator('#update-release-url').inputValue() === releaseInfo.release_url &&
+    await ui.locator('#update-download-url').inputValue() === releaseInfo.download_url, 'update results show both versions, literal notes and official links');
+  await checkUpdate('#update-retry');
+  await finishUpdate({ state: 'failed', error: '连接 GitHub 超时' });
+  assert((await updateStatus.innerText()).includes('超时') && await ui.locator('#update-download-url').isHidden(),
+    'failed checks explain the error without offering stale downloads');
+  await page.evaluate(() => { window.mock.snapshot.version = '0.1.7'; });
+  await checkUpdate('#update-retry');
+  await finishUpdate({ ...releaseInfo, available: false });
+  assert((await updateStatus.innerText()).includes('已是最新正式版'), 'retry matches the updated runtime against the latest stable version');
+  await ui.locator('#close-update').click();
+  assert(JSON.stringify(await saved()) === JSON.stringify(beforeCheck) && await ui.locator('#admin-url').inputValue() === 'https://admin.example.invalid' &&
+    await ui.locator('#admin-api-key').inputValue() === 'ui-secret-canary' && !await page.evaluate(() => window.mock.requests.some((r) => r.type === 'config.test')),
+    'version checks neither persist drafts nor clear edits or trigger manual collection');
+  checks.push('manual version checks, single-flight, safe release notes and retry without saving drafts');
   assert(await ui.locator('#collect-upstream, #upstream-rates-enabled').count() === 0, 'upstream snapshot switch is removed');
   for (const id of ['2081', '2082', '2083']) {
     await ui.locator('#new-account-id').fill(id);
@@ -228,7 +273,10 @@
   await ui.locator('#edit-save-button').click();
   assert(await ui.locator('#account-dialog').isVisible() && await ui.locator('#edit-rate-error').isVisible(), 'blank fixed rate rejected');
   await ui.locator('#edit-fixed-rate').fill('1.25');
-  await save(() => ui.locator('#edit-save-button').click());
+  await ui.locator('#edit-save-button').click();
+  assert((await ui.locator('#account-impact-warning').innerText()).includes('重置') &&
+    (await ui.locator('#account-impact-list').innerText()).includes('1.25×'), 'move preview shows window reset and simultaneous rate change');
+  await save(() => ui.locator('#confirm-account-impact').click());
   await ui.locator('#account-dialog').waitFor({ state: 'hidden' });
   await poll();
   assert((await saved()).account_settings.find((a) => a.account_id === 2081).fixed_rate === 1.25 && (await row('2081').innerText()).includes('1.25×'), 'exact fixed rate persists across old runtime snapshot');
@@ -257,6 +305,26 @@
   assert(!(await ui.locator('#action-message').innerText()).includes('ui-secret-canary') && !(await ui.locator('#action-message').innerText()).includes('宿主未完成请求'), 'specific host error is shown without leaking the key');
   await page.evaluate(() => { window.mock.rejectTypes = []; });
   checks.push('specific host errors are shown');
+  // A failed connection save must not be silently retried by an unrelated action.
+  const oldPoll = await ui.locator('#poll-seconds').inputValue();
+  await ui.locator('#poll-seconds').fill('84');
+  await ui.locator('#feishu-app-id').fill('cli_unsaved');
+  await ui.locator('#feishu-notify-switch').check();
+  await save(() => ui.locator('#save-config').click());
+  const savedConnection = await saved();
+  assert(savedConnection.admin_url === 'https://admin.example.invalid' && savedConnection.admin_api_key === 'ui-secret-canary' &&
+    savedConnection.poll_seconds === Number(oldPoll) && !savedConnection.feishu_app_id && !savedConnection.feishu_notify_switch &&
+    await ui.locator('#poll-seconds').inputValue() === '84' && await ui.locator('#feishu-app-id').inputValue() === 'cli_unsaved' &&
+    await ui.locator('#feishu-notify-switch').isChecked(), 'saving a connection preserves and excludes rule and notification drafts');
+  await ui.locator('#poll-seconds').fill(oldPoll);
+  await ui.locator('#feishu-app-id').fill('');
+  await ui.locator('#feishu-notify-switch').uncheck();
+  await ui.locator('#admin-url').fill('https://unsaved.invalid');
+  await save(() => ui.locator('#save-rules').click());
+  assert((await saved()).admin_url === savedConnection.admin_url && await ui.locator('#admin-url').inputValue() === 'https://unsaved.invalid',
+    'saving rules never attaches an existing management key to a draft address');
+  await ui.locator('#admin-url').fill(savedConnection.admin_url);
+  checks.push('separate management connection, rule and notification drafts');
   const gradeCache = (grade) => ui.locator(`#quality-${grade}-cache`);
   const gradeTTFT = (grade) => ui.locator(`#quality-${grade}-ttft`);
   const gradeLegend = ui.locator('#quality-grade-legend');
@@ -343,6 +411,11 @@
   const transfer = await inner.evaluateHandle(() => new DataTransfer());
   await row('2082').dispatchEvent('dragstart', { dataTransfer: transfer });
   await ui.locator('[data-group-id=reserve]').dispatchEvent('drop', { dataTransfer: transfer });
+  await ui.locator('#cancel-account-impact').click();
+  assert((await saved()).account_settings.find((a) => a.account_id === 2082)?.group === 'good', 'cancelling a drop preserves the original group');
+  await row('2082').dispatchEvent('dragstart', { dataTransfer: transfer });
+  await ui.locator('[data-group-id=reserve]').dispatchEvent('drop', { dataTransfer: transfer });
+  await save(() => ui.locator('#confirm-account-impact').click());
   await page.waitForFunction(() => window.mock.config.account_settings.find((a) => a.account_id === 2082)?.group === 'reserve');
   assert((await ui.locator('#automation-toggle').innerText()) === '启动监控', 'explicit start-monitor label');
   assert(!(await ui.locator('#automation-toggle').isDisabled()), 'default 1.0 multiplier is available when upstream rate is missing');
@@ -437,8 +510,14 @@
   assert(await monitor.locator('tr.monitor-history-row[data-history-account-id="2081"]').count() === 0,
     'account history is empty before moving a live account');
   await row('2081').locator('.row-edit').click();
+  await ui.locator('#edit-group').selectOption('excellent');
+  await ui.locator('#edit-save-button').click();
+  await save(() => ui.locator('#confirm-account-impact').click());
+  await ui.locator('#account-dialog').waitFor({ state: 'hidden' });
+  await row('2081').locator('.row-edit').click();
   await ui.locator('#edit-group').selectOption('general');
-  await save(() => ui.locator('#edit-save-button').click());
+  await ui.locator('#edit-save-button').click();
+  await save(() => ui.locator('#confirm-account-impact').click());
   await ui.locator('#account-dialog').waitFor({ state: 'hidden' });
   const movedConfig = await saved();
   await poll();
@@ -447,7 +526,9 @@
     'live account can be moved to another group without stopping monitoring');
   assert(movedConfig.automation_enabled, 'moving an account does not stop monitoring');
   await ui.locator('#new-account-id').fill('2085');
-  await save(() => ui.locator('#add-account-button').click());
+  await ui.locator('#add-account-button').click();
+  assert((await ui.locator('#account-impact-warning').innerText()).includes('关闭'), 'live single addition warns about temporary group shutdown');
+  await save(() => ui.locator('#confirm-account-impact').click());
   await page.evaluate(() => window.mock.snapshot.accounts.push({ ...window.mock.snapshot.accounts[0], id: 2085,
     name: '新增 API Key', platform: 'openai', group: 'temporary', state: 'observing' }));
   await poll();
@@ -1139,9 +1220,10 @@
       links.scrollLeft = links.scrollWidth;
       const button = document.querySelector('#automation-toggle').getBoundingClientRect();
       const version = document.querySelector('#top-version').getBoundingClientRect();
-      return [button, version].every((box) => box.left >= 0 && box.right <= document.documentElement.clientWidth) &&
+      const update = document.querySelector('#check-update').getBoundingClientRect();
+      return [button, version, update].every((box) => box.width > 0 && box.left >= 0 && box.right <= document.documentElement.clientWidth) &&
         Math.abs(button.right - (nav.getBoundingClientRect().right - parseFloat(getComputedStyle(nav).paddingRight))) < 1;
-    }), `monitor CTA stays pinned to the right and version remains visible at ${width}`);
+    }), `monitor CTA stays pinned to the right, version and update control fit at ${width}`);
     assert(await inner.evaluate(() => [...document.querySelectorAll('.group-section')].every((group) => {
       const box = group.getBoundingClientRect();
       return [...group.querySelector('.group-header').children].every((node) => {

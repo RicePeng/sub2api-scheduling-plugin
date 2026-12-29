@@ -39,6 +39,11 @@ window.addEventListener('message', (event) => {
   if (window.mock.rejectTypes.includes(message.type)) { window.respond(message, { ok: false, error: 'ui-secret-canary: permission denied' }); return; }
   if (message.type === 'config.load') window.respond(message, { config: window.mock.config });
   if (message.type === 'config.save') {
+    if (message.config.update_check) {
+      window.mock.snapshot.update_check = { token: message.config.update_check, state: 'running' };
+      window.respond(message, { config: window.mock.config });
+      return;
+    }
     window.mock.config = { ...message.config };
     const command = message.config.account_request;
     if (command?.prompt || command?.mode === 'dubias') {

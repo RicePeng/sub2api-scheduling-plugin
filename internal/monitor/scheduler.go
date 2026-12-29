@@ -26,11 +26,13 @@ type managedAccount struct {
 	priority                              int
 	schedulable                           bool
 	candidate                             bool
+	recoveryWindows                       int
 	history                               *accountQualityHistory
 	qualityWindows                        []adminapi.QualityWindow
 	priorQualityWindows                   []adminapi.QualityWindow
 	priorQualityPending                   bool
 	recordResetHistory                    bool
+	deferHistory                          bool
 	collectionElapsed                     time.Duration
 	usagePages                            int
 }
@@ -52,12 +54,17 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 	candidates := map[string]*managedAccount{}
 	for _, item := range items {
 		a, row := item.account, &item.row
+		if !item.readOK {
+			// A failed identity read has no account ID. Interrupt this account's
+			// lead by the requested ID, without treating it as a verified record.
+			if previous := ledger.Records[strconv.FormatInt(row.ID, 10)]; previous != nil {
+				previous.LeadRounds = 0
+			}
+			continue
+		}
 		key := strconv.FormatInt(a.ID, 10)
 		r := ledger.Records[key]
 		item.record = r
-		if !item.readOK {
-			continue
-		}
 		if a.Type != "apikey" {
 			if r != nil {
 				row.Error = "非 API Key 账号有旧记录，请人工核对，插件不会写入"
@@ -92,7 +99,7 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 					} else if a.Schedulable && !r.TargetSchedulable {
 						row.Reason = "运行监控后检测到人工开启调度；保持调度开启"
 					}
-					if item.selected && a.Schedulable && a.Active(now) && groupRank(item.setting.Group) < len(callGroups) {
+					if item.selected && item.setting.MaintenanceUntil <= now.Unix() && a.Schedulable && a.Active(now) && groupRank(item.setting.Group) < len(callGroups) {
 						selectWinner(winners, a.Platform, groupRank(item.setting.Group))
 					}
 				}
@@ -143,6 +150,7 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 		r.Group, r.Platform, r.Policy = item.setting.Group, a.Platform, rule
 		r.RecoveryDeadline = nil // Upgraded trials no longer have an observation deadline.
 		item.priority = c.GroupPriority(a.Platform, item.setting.Group)
+		item.recoveryWindows = c.Scheduling(a.Platform).RecoveryWindows
 		if item.setting.Group == "temporary" {
 			row.State, row.Reason = "temporary", "临时组不参与调用，优先级固定为 99"
 			item.managed = true
@@ -163,6 +171,14 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 		}
 		if a.Status != "active" || (a.ExpiresAt != nil && *a.ExpiresAt <= now.Unix()) {
 			row.State, row.Reason = "unavailable", row.Availability
+			item.managed = true
+			continue
+		}
+		if item.setting.MaintenanceUntil > now.Unix() {
+			if r.PendingField == "" {
+				r.FallbackPending = false
+			}
+			row.State, row.Reason = "maintenance", "维护期间暂停调用，到期后按原组规则重新评估"
 			item.managed = true
 			continue
 		}
@@ -231,6 +247,9 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 		}
 		// Price is a scheduling policy, not evidence of a broken account.
 		if unknownPlatforms[a.Platform] || unknownPlatforms["*"] {
+			// Recovery can still be displayed as running. Do not advance the
+			// history cursor past windows the frozen scheduler has not evaluated.
+			item.deferHistory = true
 			item.schedulable, item.priority = a.Schedulable, a.Priority
 			row.State, row.Reason = "collection_wait", "本平台采集未完成，保留现有调度"
 			if r.RecoveryStartedAt != nil && a.Schedulable {
@@ -316,24 +335,7 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 		fallback.candidate, fallback.eligible = true, true
 		candidates[platform] = fallback
 	}
-	exclusive := map[string]*managedAccount{}
-	for _, item := range items {
-		if !item.eligible || item.candidate || item.setting.Group != "excellent" {
-			continue
-		}
-		rule := c.GroupRule(item.account.Platform, "excellent")
-		if rule.ExclusiveRateBelow <= 0 || item.row.EffectiveRate == nil || *item.row.EffectiveRate >= rule.ExclusiveRateBelow {
-			continue
-		}
-		if reason := exclusiveExitReason(rule, item); reason != "" {
-			item.row.Reason = joinError(item.row.Reason, reason)
-			continue
-		}
-		old := exclusive[item.account.Platform]
-		if old == nil || *item.row.EffectiveRate < *old.row.EffectiveRate || (*item.row.EffectiveRate == *old.row.EffectiveRate && item.row.ID < old.row.ID) {
-			exclusive[item.account.Platform] = item
-		}
-	}
+	preferred := preferredAccounts(c, items, unknownPlatforms)
 	for _, item := range items {
 		if !item.eligible || item.setting.Group == "always_on" {
 			continue
@@ -379,12 +381,21 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 			item.row.State, item.row.Reason = "group_wait", "等待前序调用组全部不可用"
 			continue
 		}
-		if chosen := exclusive[item.account.Platform]; item.setting.Group == "excellent" && chosen != nil && chosen != item {
-			item.row.State, item.row.Reason = "exclusive_wait", "优先组低倍率账号独占调用"
+		if chosen := preferred[item.account.Platform]; item.setting.Group == "excellent" && chosen != nil && chosen != item {
+			item.row.State = "exclusive_wait"
+			reason := fmt.Sprintf("优先组由低倍率账号 #%d 独占调用", chosen.account.ID)
+			if chosen.row.SchedulingScore != nil {
+				item.row.State = "score_wait"
+				reason = fmt.Sprintf("优先组按综合评分选择账号 #%d", chosen.account.ID)
+			} else if c.Scheduling(item.account.Platform).MinimumAvailable > 1 {
+				reason = fmt.Sprintf("优先组按低倍率选择账号 #%d", chosen.account.ID)
+			}
+			item.row.Reason = joinError(item.row.Reason, reason)
 			continue
 		}
 		item.schedulable = true
 	}
+	fillMinimumAvailable(c, items, unknownPlatforms, now)
 	for _, item := range items {
 		updateRecordStatus(ledger, item, now)
 	}
@@ -413,14 +424,14 @@ func (e *Engine) schedule(ctx context.Context, api API, store Store, ledger *Led
 			continue // A confirmed host error already prevents routing.
 		}
 		platform := item.account.Platform
-		if !item.restoring && item.setting.Group != "always_on" && unconfirmedFallbacks[platform] {
+		if !item.restoring && item.setting.Group != "always_on" && item.setting.MaintenanceUntil <= now.Unix() && unconfirmedFallbacks[platform] {
 			if item.schedulable != item.account.Schedulable || item.priority != item.account.Priority {
 				item.row.State, item.row.Reason = "group_wait", "本平台托底写入未确认，保留当前调度"
 				updateRecordStatus(ledger, item, now)
 			}
 			continue
 		}
-		if !item.restoring && !item.schedulable && item.account.Schedulable && blockedTransitions[item.account.Platform] {
+		if !item.restoring && !item.schedulable && item.account.Schedulable && item.setting.MaintenanceUntil <= now.Unix() && blockedTransitions[item.account.Platform] {
 			item.row.State, item.row.Reason = "group_wait", "后备账号开启未确认，暂时保留当前调度"
 			updateRecordStatus(ledger, item, now)
 			continue
@@ -525,7 +536,8 @@ func fallbackCandidates(items []*managedAccount, winners map[string]int, recover
 			continue
 		}
 		pendingPlatforms[platform] = true
-		if _, hasWinner := winners[platform]; hasWinner || !item.setting.Fallback || ledger.FallbackAttempts[platform] >= c.FallbackLimit(platform) {
+		if _, hasWinner := winners[platform]; hasWinner || item.setting.MaintenanceUntil > now.Unix() ||
+			!item.setting.Fallback || ledger.FallbackAttempts[platform] >= c.FallbackLimit(platform) {
 			continue
 		}
 		if !selectedCallAccount(item) || unknownPlatforms[platform] || unknownPlatforms["*"] ||
@@ -547,7 +559,7 @@ func fallbackCandidates(items []*managedAccount, winners map[string]int, recover
 		if trial := recoveryCandidates[platform]; trial != nil && trial.record != nil && trial.record.RecoveryStartedAt != nil {
 			continue // The platform already has a host-confirmed recovery trial in flight.
 		}
-		if !selectedCallAccount(item) || item.record == nil ||
+		if !selectedCallAccount(item) || item.record == nil || item.setting.MaintenanceUntil > now.Unix() ||
 			!item.setting.Fallback || fallbackAttempted(ledger, platform, item.account.ID) || ledger.FallbackAttempts[platform] >= c.FallbackLimit(platform) ||
 			item.record.AccountFault || item.record.Phase == "manual_change" ||
 			(item.setting.DesiredSchedulable != nil && !*item.setting.DesiredSchedulable) || !item.account.Active(now) ||
@@ -638,12 +650,11 @@ func (s *switchTracker) observe(session time.Time, items []*managedAccount, unkn
 	for _, item := range items {
 		if !item.readOK || !item.selected || item.account.Type != "apikey" || item.restoring ||
 			groupRank(item.setting.Group) >= len(callGroups) || unknownPlatforms["*"] || unknownPlatforms[item.account.Platform] ||
-			!item.row.Schedulable || !item.account.Active(now) || item.row.Error != "" {
+			item.setting.MaintenanceUntil > now.Unix() || !item.row.Schedulable || !item.account.Active(now) || item.row.Error != "" {
 			continue
 		}
 		old := current[item.account.Platform]
-		if old == nil || item.row.Priority < old.row.Priority ||
-			(item.row.Priority == old.row.Priority && item.account.ID < old.account.ID) {
+		if old == nil || preferredForTracking(item, old) {
 			current[item.account.Platform] = item
 		}
 	}
@@ -674,6 +685,19 @@ func (s *switchTracker) observe(session time.Time, items []*managedAccount, unkn
 		s.events = s.events[1:]
 	}
 	return append([]SwitchDecision{}, s.timeline...), len(s.events)
+}
+
+// A minimum-capacity peer can share the selected account's host priority.
+// Keep the policy winner in the timeline instead of picking the lowest ID.
+func preferredForTracking(a, b *managedAccount) bool {
+	if a.row.Priority != b.row.Priority {
+		return a.row.Priority < b.row.Priority
+	}
+	aPreferred, bPreferred := a.record != nil && a.record.Preferred, b.record != nil && b.record.Preferred
+	if aPreferred != bPreferred {
+		return aPreferred
+	}
+	return a.account.ID < b.account.ID
 }
 
 func (s *switchTracker) startCycle(now time.Time) {
@@ -711,7 +735,8 @@ func monitoringMetrics(ledger *Ledger, c config.Config, items []*managedAccount,
 		if item.row.State == "account_error" || item.row.State == "paused" || item.row.State == "temporary_retry" || item.row.State == "unavailable" {
 			metrics.AbnormalAccounts++
 		}
-		if item.readOK && item.account.Type == "apikey" && item.setting.Group != "temporary" && item.account.Active(now) && item.row.Schedulable {
+		if item.readOK && item.account.Type == "apikey" && item.setting.Group != "temporary" &&
+			item.setting.MaintenanceUntil <= now.Unix() && item.account.Active(now) && item.row.Schedulable {
 			metrics.CallableAccounts++
 		}
 		if item.record != nil {
@@ -746,7 +771,7 @@ func monitoringSummary(ledger *Ledger, c config.Config, items []*managedAccount,
 		if item.selected && (!item.readOK || item.row.Error != "" || item.row.State == "account_error" || item.row.State == "manual_change" || pendingWrite) {
 			return "unknown", "部分账号采集或调度未确认"
 		}
-		if item.selected && item.account.Type == "apikey" && item.setting.Group != "temporary" &&
+		if item.selected && item.account.Type == "apikey" && item.setting.Group != "temporary" && item.setting.MaintenanceUntil <= now.Unix() &&
 			item.row.Schedulable && item.account.Active(now) {
 			callable = true
 		}
@@ -761,7 +786,6 @@ func monitoringSummary(ledger *Ledger, c config.Config, items []*managedAccount,
 }
 
 func triggerWindows(r config.Rule) int  { return max(2, r.TriggerSamples) }
-func recoveryWindows(r config.Rule) int { return 1 }
 func recoverySeconds(r config.Rule) int { return 0 }
 func retryBackoff(baseSeconds, level int) time.Duration {
 	delay := time.Duration(max(30, baseSeconds)) * time.Second
@@ -786,7 +810,7 @@ func recordFailure(r *ActionRecord, kind, reason string, now time.Time, rule con
 	r.FailureKind, r.Reason, r.LastFailureAt, r.HoldUntil = kind, reason, &now, &until
 	r.RecoveryFailureKind, r.RecoveryFailureAt = recoveryFailureKind(kind, reason), &now
 	r.RecoveryTrial, r.RecoveryStartedAt, r.RecoveryDeadline = false, nil, nil
-	r.GoodWindows = 0
+	r.GoodWindows, r.LastQualifiedRequests = 0, 0
 }
 
 func recoveryFailureKind(kind, reason string) string {
@@ -817,6 +841,7 @@ func retryFailed(r *ActionRecord, reason string, now time.Time, rule config.Rule
 	r.Reason = "临时状态恢复未确认：" + reason
 }
 func resetHealth(r *ActionRecord) {
+	r.Preferred, r.LeadRounds = false, 0
 	r.HoldUntil, r.SampleSince, r.LastFailureAt, r.RecoveryStartedAt, r.RecoveryDeadline = nil, nil, nil, nil, nil
 	r.DegradationLevel = 0
 	r.RecoveryTrial, r.AccountFault = false, false
@@ -841,8 +866,8 @@ func startTrial(item *managedAccount, since, now time.Time, rule config.Rule) {
 }
 func setRecoveryStatus(item *managedAccount) {
 	item.row.State = "recovering"
-	item.row.Reason = fmt.Sprintf("原组优先级 %d 恢复试运行；一个完整窗口达到一般或以上后确认恢复；后备组保持开启",
-		item.priority)
+	item.row.Reason = fmt.Sprintf("原组优先级 %d 恢复试运行，连续合格窗口 %d/%d，后备组保持开启",
+		item.priority, item.record.GoodWindows, max(1, item.recoveryWindows))
 }
 func finishRecovery(r *ActionRecord) {
 	r.FailureKind, r.Reason = "", ""
@@ -948,12 +973,16 @@ func (e *Engine) clearTemporary(ctx context.Context, api API, store Store, ledge
 }
 
 func exclusiveExitReason(rule config.Rule, item *managedAccount) string {
-	if item == nil || !item.row.Complete || item.row.Requests != config.QualityWindowRequests || len(item.qualityWindows) == 0 {
-		return ""
-	}
-	summary := qualityGrade(rule.QualityGrades, item.qualityWindows[len(item.qualityWindows)-1])
-	if summary.Key == "abnormal" {
-		return fmt.Sprintf("最近完整质量窗口异常（%d/%d 达标），退出独占并按本组规则调用", summary.Qualified, config.QualityWindowRequests)
+	row := &item.row
+	switch {
+	case !completeMetrics(row):
+		return "有效缓存与首字样本不足，退出独占"
+	case *row.CacheRatio < rule.ExclusiveMinCacheRatio:
+		return "最近 20 次平均缓存低于独占下限，退出独占"
+	case *row.AverageFirstTokenMs > rule.ExclusiveMaxAverageFirstTokenMs:
+		return "最近 20 次平均首字时间超过独占上限，退出独占"
+	case item.record.BadWindows > 0:
+		return "最近完整质量窗口异常，退出独占"
 	}
 	return ""
 }
@@ -1011,7 +1040,11 @@ func (e *Engine) syncSchedule(ctx context.Context, api API, store Store, ledger 
 		if !matchesPending {
 			return errors.New("上次管理写入尚未确认，等待宿主状态同步后再操作")
 		}
-		fields = []string{r.PendingField}
+		// Confirm the pending intent first. The other field can still need a
+		// write before a backup can be closed or the restoration record removed.
+		if fields[0] != r.PendingField {
+			fields[0], fields[1] = fields[1], fields[0]
+		}
 	}
 	for _, field := range fields {
 		desiredPriority, desiredSchedulable := item.priority, item.schedulable

@@ -26,6 +26,9 @@ type feishuSettings struct {
 	receiveIDType, receiveID string
 	adminURL, executor       string
 	cooldown                 int
+	recovery, switches       bool
+	unavailable, daily       bool
+	summaryHour              int
 }
 
 func notificationSettings(c config.Config) feishuSettings {
@@ -34,26 +37,31 @@ func notificationSettings(c config.Config) feishuSettings {
 		appID:   c.FeishuAppID, appSecret: c.FeishuAppSecret,
 		receiveIDType: c.FeishuReceiveIDType, receiveID: c.FeishuReceiveID,
 		adminURL: c.AdminURL, executor: c.ExecutorHostname, cooldown: c.FeishuCooldownSeconds,
+		recovery: c.FeishuNotifyRecovery, switches: c.FeishuNotifySwitch,
+		unavailable: c.FeishuNotifyUnavailable, daily: c.FeishuDailySummary, summaryHour: c.FeishuSummaryHour,
 	}
 }
 
 type feishuAlert struct {
 	key, text string
 	once      bool
+	resolves  string
 }
 
 type feishuNotifier struct {
-	mu        sync.Mutex
-	settings  feishuSettings
-	client    *http.Client // Optional test transport.
-	token     feishuToken
-	inFlight  bool
-	cancel    context.CancelFunc
-	revision  uint64
-	delivery  *FeishuDelivery
-	failures  map[int64]int
-	lastTry   map[string]time.Time
-	delivered map[string]bool
+	mu          sync.Mutex
+	settings    feishuSettings
+	client      *http.Client // Optional test transport.
+	token       feishuToken
+	inFlight    bool
+	cancel      context.CancelFunc
+	revision    uint64
+	delivery    *FeishuDelivery
+	failures    map[int64]int
+	lastTry     map[string]time.Time
+	delivered   map[string]bool
+	switchSince time.Time
+	summaryDay  string
 }
 
 func (n *feishuNotifier) status() *FeishuDelivery {
@@ -79,11 +87,13 @@ func (n *feishuNotifier) configureLocked(settings feishuSettings) {
 	n.token = feishuToken{}
 	n.revision++
 	n.failures, n.lastTry, n.delivered = map[int64]int{}, map[string]time.Time{}, map[string]bool{}
+	n.switchSince = time.Time{}
+	n.summaryDay = ""
 }
 
 // One bounded delivery can be in flight. Subsequent polling rounds re-evaluate
 // active faults and confirmed fallback events, so host reads never wait for it.
-func (n *feishuNotifier) observe(ctx context.Context, c config.Config, s Status, ledger *Ledger, kvReady bool, now time.Time) {
+func (n *feishuNotifier) observe(ctx context.Context, c config.Config, s Status, ledger *Ledger, kvReady bool, now time.Time, store Store) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	settings := notificationSettings(c)
@@ -97,16 +107,25 @@ func (n *feishuNotifier) observe(ctx context.Context, c config.Config, s Status,
 	}
 	failures := map[int64]int{}
 	var alerts []feishuAlert
+	active := map[string]bool{}
 	if !kvReady {
 		alerts = append(alerts, feishuAlert{key: "kv", text: "宿主 KV 不可用，自动管理已暂停"})
+	} else {
+		alerts = n.appendRecovery(alerts, active, "kv", "宿主 KV 已恢复")
 	}
 	for _, a := range s.Accounts {
 		if !configured[a.ID] {
 			continue
 		}
 		id := strconv.FormatInt(a.ID, 10)
-		if a.Status == "error" && a.ReadOK && a.Type == "apikey" {
+		switch {
+		case !a.ReadOK:
+			// A missed identity read is not evidence that an error cleared.
+			active["account:"+id] = true
+		case a.Status == "error" && a.Type == "apikey":
 			alerts = append(alerts, feishuAlert{key: "account:" + id, text: "账号 #" + id + " 异常，需人工处理"})
+		case a.Status == "active" && a.Type == "apikey":
+			alerts = n.appendRecovery(alerts, active, "account:"+id, "账号 #"+id+" 的宿主状态已恢复正常")
 		}
 		if !s.SamplingActive {
 			failures[a.ID] = n.failures[a.ID]
@@ -120,6 +139,8 @@ func (n *feishuNotifier) observe(ctx context.Context, c config.Config, s Status,
 			}
 		case "skipped":
 			failures[a.ID] = n.failures[a.ID] // No observation for this account.
+		case "collecting", "no_samples", "unconfirmed":
+			alerts = n.appendRecovery(alerts, active, "collection:"+id, "账号 #"+id+" 采集已恢复")
 		}
 	}
 	n.failures = failures
@@ -134,7 +155,14 @@ func (n *feishuNotifier) observe(ctx context.Context, c config.Config, s Status,
 			}
 		}
 	}
-	active := make(map[string]bool, len(alerts))
+	if kvReady && s.SamplingActive {
+		if settings.switches {
+			alerts = n.appendSwitches(alerts, s)
+		}
+		if settings.unavailable {
+			alerts = n.appendPlatformAlerts(alerts, c, s, ledger, active)
+		}
+	}
 	for _, a := range alerts {
 		active[a.key] = true
 	}
@@ -145,27 +173,37 @@ func (n *feishuNotifier) observe(ctx context.Context, c config.Config, s Status,
 			active["collection:"+strconv.FormatInt(id, 10)] = true
 		}
 	}
+	if n.inFlight {
+		return
+	}
 	for key := range n.lastTry {
-		if !active[key] && (kvReady || !strings.HasPrefix(key, "fallback:")) {
+		if !kvReady && (strings.HasPrefix(key, "fallback:") || strings.HasPrefix(key, "platform:") || strings.HasPrefix(key, "switch:")) {
+			continue
+		}
+		if !active[key] {
 			delete(n.lastTry, key)
 			delete(n.delivered, key)
 		}
 	}
-	if n.inFlight {
-		return
-	}
 	var selected []feishuAlert
-	lines := []string{"Sub2API 调度告警"}
+	var lines []string
 	cooldown := time.Duration(settings.cooldown) * time.Second
 	for _, a := range alerts {
-		if n.delivered[a.key] || now.Sub(n.lastTry[a.key]) < cooldown {
+		if (a.once && n.delivered[a.key]) || now.Sub(n.lastTry[a.key]) < cooldown {
 			continue
 		}
 		n.lastTry[a.key] = now
 		lines = append(lines, a.text)
 		selected = append(selected, a)
 	}
-	if len(selected) == 0 {
+	if len(selected) > 0 {
+		lines = append([]string{"Sub2API 调度通知"}, lines...)
+	}
+	var day, summary string
+	if settings.daily && kvReady && store != nil && s.SamplingActive && s.SnapshotError == "" {
+		day, summary = dailySummary(s, now, settings.summaryHour, n.summaryDay)
+	}
+	if len(selected) == 0 && day == "" {
 		return
 	}
 	deliverCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -175,7 +213,26 @@ func (n *feishuNotifier) observe(ctx context.Context, c config.Config, s Status,
 	revision, client, token := n.revision, n.client, n.token
 	go func() {
 		defer cancel()
-		state, message := deliverFeishu(deliverCtx, client, settings, strings.Join(lines, "\n"), now, &token)
+		var state, message string
+		var includeSummary bool
+		if day != "" {
+			send, err := reserveSummary(deliverCtx, store, day)
+			if err != nil {
+				day = ""
+				state, message = "failed", "无法确认每日汇总记录，本轮未发送汇总"
+			} else if send {
+				includeSummary = true
+				lines = append(lines, summary)
+			}
+		}
+		if len(lines) > 0 {
+			state, message = deliverFeishu(deliverCtx, client, settings, strings.Join(lines, "\n"), now, &token)
+			if includeSummary {
+				message = "含每日汇总，" + message
+			} else if summary != "" && day == "" {
+				message += "。汇总记录不可用，本轮未发送汇总"
+			}
+		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		if revision != n.revision {
@@ -183,10 +240,20 @@ func (n *feishuNotifier) observe(ctx context.Context, c config.Config, s Status,
 		}
 		n.inFlight, n.cancel = false, nil
 		n.token = token
+		if day != "" {
+			n.summaryDay = day
+		}
+		if state == "" {
+			return // A restarted process found today's summary marker in KV.
+		}
 		n.delivery = &FeishuDelivery{State: state, Message: message, Time: time.Now().UTC()}
 		if state == "sent" {
 			for _, a := range selected {
-				if a.once {
+				if a.resolves != "" {
+					delete(n.lastTry, a.resolves)
+					delete(n.delivered, a.resolves)
+					delete(n.lastTry, a.key)
+				} else if a.once || settings.recovery {
 					n.delivered[a.key] = true
 				}
 			}

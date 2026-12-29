@@ -1,0 +1,128 @@
+/* Account management, including the selection and change-preview dialogs. */
+#view-groups { font-variant-numeric: tabular-nums; }
+#view-groups .view-heading { align-items: center; }
+#view-groups .add-account-form { width: min(100%, 420px); }
+#view-groups #new-account-id { width: 158px; }
+#view-groups .account-tools, #view-groups .group-section, #account-no-matches {
+  padding: 12px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow);
+}
+#view-groups .account-tools { gap: 10px 18px; margin-bottom: 14px; font-size: 13px; }
+#view-groups .account-filters, #view-groups .account-selection { display: flex; align-items: center; gap: 10px; min-width: 0; }
+#view-groups .account-filters { flex: 1 1 545px; }
+#view-groups .account-search-field { position: relative; flex: 1; min-width: 0; }
+#view-groups .account-search-field svg { position: absolute; left: 11px; color: var(--muted); pointer-events: none; }
+#view-groups #account-search { width: 100%; padding-left: 34px; }
+#view-groups .sort-control { width: auto; }
+#view-groups #sort-direction { width: 100%; font-size: 13px; }
+#view-groups .account-selection { margin-left: auto; gap: 14px; white-space: nowrap; }
+#view-groups .account-selection label { gap: 7px; font-weight: 500; }
+#view-groups #account-matches { font-size: 12px; }
+#view-groups #clear-account-filter { padding-inline: 4px; border: 0; color: var(--green); background: transparent; box-shadow: none; }
+#account-no-matches { padding: 32px 14px; color: var(--muted); text-align: center; }
+
+#view-groups .groups-list { gap: 14px; }
+#view-groups .group-section { padding: 0; }
+#view-groups .group-header { grid-template-columns: auto minmax(0, 1fr) auto 30px; gap: 10px; min-height: 0; padding: 14px 16px 0; }
+#view-groups .group-header > * { grid-column: auto; grid-row: auto; }
+#view-groups .group-order-number { padding: 6px; border-radius: 7px; font: 650 12px/1.2 var(--font); color: var(--group-color); background: var(--group-soft); }
+#view-groups .group-title h3 { font-size: 15px; }
+#view-groups .group-availability { color: var(--muted); font-size: 12px; }
+#view-groups .group-badge { padding: 3px 8px; border-radius: 6px; background: var(--surface-alt); color: var(--muted); font-size: 12px; font-weight: 550; }
+#view-groups .group-actions { width: 30px; height: 30px; }
+#view-groups .expand-button { border-color: transparent; background: transparent; color: var(--muted); }
+#view-groups .expand-button:hover { color: var(--green); background: var(--green-soft); }
+#view-groups .group-settings-summary { margin: 7px 16px 12px; padding: 0; font-size: 12px; line-height: 1.65; background: none; }
+#view-groups .group-settings-summary summary { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; cursor: pointer; }
+#view-groups .group-settings-summary summary span span { display: inline-block; }
+#view-groups .group-settings-summary summary::-webkit-details-marker { display: none; }
+#view-groups .account-rule-toggle { flex: none; color: var(--green); }
+#view-groups .group-settings-summary p { margin-top: 6px; padding: 8px 10px; border-radius: 7px; background: var(--surface-alt); }
+#view-groups .group-content { container-type: inline-size; padding: 0 16px 3px; }
+#view-groups .empty-group { margin: 0; padding: 18px 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; text-align: center; }
+#view-groups .account-row { grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; padding: 13px 0; border-top-color: var(--line); }
+#view-groups .account-row:has(.account-select:checked) { background: var(--green-soft); box-shadow: 9px 0 var(--green-soft), -9px 0 var(--green-soft); }
+#view-groups .account-row > * { grid-column: auto; grid-row: auto; margin: 0; }
+#view-groups .account-identity { gap: 8px; }
+#view-groups .account-drag-grip { width: 14px; height: 20px; opacity: .65; background: radial-gradient(circle, var(--muted) 1.25px, transparent 1.5px) center / 6px 6px; }
+#view-groups .account-identity .avatar-mark { display: none; }
+#view-groups .account-identity strong { max-width: none; color: var(--ink); font-size: 14px; line-height: 1.45; }
+#view-groups .account-identity small, #view-groups .account-base-url { margin-top: 3px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+#view-groups .account-base-url { max-width: 100%; }
+#view-groups .account-health-flag { color: var(--danger); }
+#view-groups .rate-pair { align-items: center; max-width: 104px; padding: 4px 7px; border: 0; border-radius: 6px; font-size: 12px; }
+#view-groups .rate-pair strong { font-size: 13px; overflow-wrap: anywhere; white-space: normal; }
+#view-groups .account-actions { gap: 2px; flex-wrap: nowrap; justify-content: flex-end; }
+#view-groups .account-actions button { padding: 5px 7px; min-height: 32px; border: 0; border-radius: 6px; font-size: 13px; font-weight: 550; background: transparent; box-shadow: none; }
+#view-groups .row-schedule { color: var(--ink); }
+#view-groups .row-edit, #view-groups .row-schedule.off { color: var(--green); }
+#view-groups .account-actions button:disabled { color: var(--muted); opacity: .8; }
+#view-groups .account-actions button:enabled:hover { background: var(--surface-alt); }
+#view-groups .account-actions .row-remove:enabled:hover { background: var(--danger-soft); }
+
+:is(#account-dialog, #batch-dialog) .account-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+:is(#account-dialog, #batch-dialog) .account-fields .field-label, #account-dialog .rate-fieldset legend { margin: 0 0 7px; font-size: 13px; }
+:is(#account-dialog, #batch-dialog) .account-fields select { min-width: 0; max-width: 100%; font-size: 13px; }
+#account-dialog .identity-block { padding: 16px 0; overflow-wrap: anywhere; }
+#account-dialog .identity-block .avatar-mark { border-radius: 10px; }
+#account-dialog .identity-block strong { font-size: 14px; }
+#account-dialog .identity-block span { font-size: 12px; }
+#account-dialog .status-pill { max-width: 42%; border-radius: 6px; white-space: normal; }
+#account-dialog .status-pill.inactive { color: var(--muted); background: var(--surface-alt); }
+#account-dialog .status-pill.needs-attention { color: var(--gold); background: var(--gold-soft); }
+#account-dialog .account-fallback-option { align-items: flex-start; margin-top: 14px; padding: 12px; border-radius: 8px; background: var(--surface-alt); }
+#account-dialog .account-fallback-option input { flex: none; margin: 2px 0 0; }
+#account-dialog .account-fallback-option strong, #account-dialog .radio-option strong { font-size: 13px; }
+#account-dialog .account-fallback-option small, #account-dialog .radio-option small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.55; }
+#account-dialog .rate-fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-width: 0; }
+#account-dialog .radio-option { padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+#account-dialog .radio-option:has(input:checked) { border-color: var(--green); background: var(--green-soft); }
+#account-dialog .radio-option input { flex: none; }
+:is(#account-dialog, #batch-dialog) .fixed-rate-input { grid-column: 1 / -1; display: flex; width: 100%; align-items: center; gap: 10px; padding: 0; border: 0; background: transparent; font-size: 13px; }
+:is(#account-dialog, #batch-dialog) .fixed-rate-input input { flex: 1; min-width: 0; margin: 0; }
+#account-dialog .fixed-rate-input:has(input:disabled) { display: none; }
+#account-dialog .dialog-error { grid-column: 1 / -1; }
+#batch-id-summary { margin-top: 12px; line-height: 1.8; white-space: pre-line; }
+#batch-id-summary::first-line { color: var(--ink); font-weight: 600; font-size: 13px; }
+#batch-selection, #account-impact-warning { margin: 14px 0; padding: 10px 12px; border-radius: 8px; background: var(--surface-alt); font-size: 13px; text-wrap: pretty; }
+#account-impact-warning { background: var(--gold-soft); color: var(--gold); }
+#account-impact-list { color: var(--muted); font-size: 13px; }
+#account-impact-list strong { margin-bottom: 2px; color: var(--ink); }
+#delete-account-name { display: block; margin-top: 16px; overflow-wrap: anywhere; font-size: 14px; }
+#delete-account-dialog .delete-account-copy { padding-top: 6px; font-size: 13px; }
+
+@container (max-width: 460px) {
+  #view-groups .account-row { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; }
+  #view-groups .account-row .account-actions { grid-column: 1 / -1; gap: 8px; }
+}
+@media (max-width: 960px) {
+  #view-groups .groups-list { grid-template-columns: minmax(0, 1fr); }
+  #view-groups .account-selection { width: 100%; }
+}
+@media (max-width: 780px) {
+  #view-groups .view-heading { align-items: stretch; gap: 12px; }
+  #view-groups .add-account-form { width: 100%; }
+  #view-groups .account-tools { padding: 12px; }
+  #view-groups .account-selection { gap: 9px; }
+}
+@media (max-width: 620px) {
+  #view-groups .account-filters { flex-wrap: wrap; gap: 8px; }
+  #view-groups .account-search-field { flex-basis: 100%; order: -2; }
+  #view-groups .account-filters:has(#clear-account-filter:not([hidden])) .account-search-field { flex-basis: calc(100% - 80px); }
+  #view-groups #clear-account-filter { order: -1; }
+  #view-groups #account-filter, #view-groups .sort-control { flex: 1; min-width: 0; }
+  #view-groups .account-selection { flex-wrap: wrap; }
+  #view-groups .group-header { padding: 12px 12px 0; gap: 8px; }
+  #view-groups .group-settings-summary { margin: 6px 12px 10px; }
+  #view-groups .group-content { padding-inline: 12px; }
+  #view-groups .account-row { padding: 11px 0 7px; }
+}
+@media (max-width: 420px) {
+  #view-groups .account-selection label, #view-groups #account-matches { font-size: 12px; }
+  #view-groups .account-selection .button { padding-inline: 9px; }
+  #account-dialog .radio-option { padding: 10px 8px; gap: 6px; }
+  :is(#account-dialog, #batch-dialog) .account-fields { gap: 10px; }
+}
+@media (max-width: 365px) {
+  #view-groups .account-selection { gap: 6px; }
+  :is(#account-dialog, #batch-dialog) .account-fields, #account-dialog .rate-fieldset { grid-template-columns: minmax(0, 1fr); }
+}

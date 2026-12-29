@@ -227,7 +227,7 @@ func TestFeishuAppDeliveryReusesTokenAndRetriesAfterCooldown(t *testing.T) {
 	now := time.Now()
 	ledger := &Ledger{}
 	for i := 0; i < 3; i++ {
-		n.observe(ctx, c, status, ledger, true, now.Add(time.Duration(i)*time.Second))
+		n.observe(ctx, c, status, ledger, true, now.Add(time.Duration(i)*time.Second), nil)
 		n.mu.Lock()
 		inFlight := n.inFlight
 		n.mu.Unlock()
@@ -250,22 +250,22 @@ func TestFeishuAppDeliveryReusesTokenAndRetriesAfterCooldown(t *testing.T) {
 		t.Fatal("Feishu error leaked credentials into delivery status")
 	}
 	status.Accounts[0].SampleState = "skipped"
-	n.observe(ctx, c, status, ledger, true, now.Add(30*time.Second))
+	n.observe(ctx, c, status, ledger, true, now.Add(30*time.Second), nil)
 	status.Accounts[0].SampleState = "timeout"
-	n.observe(ctx, c, status, ledger, true, now.Add(time.Minute))
+	n.observe(ctx, c, status, ledger, true, now.Add(time.Minute), nil)
 	n.mu.Lock()
 	inFlight := n.inFlight
 	n.mu.Unlock()
 	if inFlight || requests.Load() != 1 {
 		t.Fatal("failed delivery retried inside the cooldown")
 	}
-	n.observe(ctx, c, status, ledger, true, now.Add(6*time.Minute))
+	n.observe(ctx, c, status, ledger, true, now.Add(6*time.Minute), nil)
 	waitDelivery("sent")
 	if tokens.Load() != 1 || requests.Load() != 2 {
 		t.Fatal("cooldown retry should send once with the cached tenant token")
 	}
 	c.AutomationEnabled, c.PreviewMode = false, true
-	n.observe(ctx, c, status, ledger, false, now.Add(12*time.Minute))
+	n.observe(ctx, c, status, ledger, false, now.Add(12*time.Minute), nil)
 	if n.status() != nil || requests.Load() != 2 || tokens.Load() != 1 {
 		t.Fatal("preview did not suspend notifications")
 	}

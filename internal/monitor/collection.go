@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -54,9 +55,66 @@ type accountRead struct {
 	skipped bool
 }
 
-func readAccounts(ctx context.Context, source API, ids []int64, budget time.Duration) []accountRead {
+type readJob struct {
+	index    int
+	cutShort bool
+}
+
+// Rotate only the dispatch indices. Results, previews and writes stay in the
+// configured order, even when the first queued account changes between rounds.
+func readOrder(ids []int64, nextID int64) []readJob {
+	start := max(0, slices.Index(ids, nextID))
+	order := make([]readJob, len(ids))
+	for i := range order {
+		order[i].index = (start + i) % len(ids)
+	}
+	return order
+}
+
+// Prefer untouched jobs. If every job started, give the tail of the queue
+// another chance when the shared deadline cut its own budget short.
+func nextReadID(ids []int64, order []readJob, skipped func(int) bool) int64 {
+	var next int64
+	for _, job := range order {
+		if skipped(job.index) {
+			return ids[job.index]
+		}
+		if job.cutShort {
+			next = ids[job.index]
+		}
+	}
+	return next
+}
+
+func sharedDeadlineReached(ctx context.Context, started time.Time, budget time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && deadline.Before(started.Add(budget)) && !time.Now().Before(deadline)
+}
+
+func readAccounts(ctx context.Context, source API, ids []int64, order []readJob, budget, rateBudget time.Duration) ([]accountRead, map[int64]*adminapi.RateSnapshot, error) {
 	reads := make([]accountRead, len(ids))
-	parallelReads(len(ids), func(i int) {
+	var rates map[int64]*adminapi.RateSnapshot
+	var rateErr error
+	// The single snapshot request shares the existing worker limit, but gets
+	// its own deadline so a stalled rate service cannot consume the round.
+	rateJobs := 0
+	if rateBudget > 0 && len(ids) > 0 {
+		rateJobs = 1
+	}
+	parallelReads(len(ids)+rateJobs, func(job int) {
+		if job < rateJobs {
+			rateCtx, cancel := context.WithTimeout(ctx, rateBudget)
+			defer cancel()
+			if rateErr = readBudgetError(rateCtx); rateErr == nil {
+				rates, rateErr = source.Rates(rateCtx)
+				if err := readBudgetError(rateCtx); err != nil {
+					rates, rateErr = nil, err
+				}
+			}
+			return
+		}
+		attempt := &order[job-rateJobs]
+		i := attempt.index
 		out := &reads[i]
 		if err := readBudgetError(ctx); err != nil {
 			out.err, out.skipped = err, true
@@ -69,18 +127,19 @@ func readAccounts(ctx context.Context, source API, ids []int64, budget time.Dura
 		out.elapsed = time.Since(started)
 		if err := readBudgetError(accountCtx); err != nil {
 			out.err = err
+			attempt.cutShort = sharedDeadlineReached(ctx, started, budget)
 		}
 	})
-	return reads
+	return reads, rates, rateErr
 }
 
 func collectUsage(readCtx context.Context, api API, store Store, ledger *Ledger, ledgerOK bool,
-	c config.Config, item *managedAccount, now time.Time, accountBudget time.Duration) {
+	c config.Config, item *managedAccount, now time.Time, accountBudget time.Duration) (cutShort bool) {
 	accountStarted := time.Now()
 	row := &item.row
 	if readBudgetError(readCtx) != nil {
 		row.SampleState, row.Error = "skipped", joinError(row.Error, "整轮采集时间已用完")
-		return
+		return false
 	}
 	accountCtx, stopAccount := context.WithTimeout(readCtx, accountBudget-item.collectionElapsed)
 	since := ledger.SamplingSince
@@ -125,6 +184,7 @@ func collectUsage(readCtx context.Context, api API, store Store, ledger *Ledger,
 	}
 	timedOut := errors.Is(readBudgetError(accountCtx), context.DeadlineExceeded) || errors.Is(readErr, context.DeadlineExceeded)
 	if timedOut {
+		cutShort = sharedDeadlineReached(readCtx, accountStarted, accountBudget-item.collectionElapsed)
 		item.priorQualityWindows = nil
 		w = adminapi.Window{PagesRead: w.PagesRead}
 		readErr = context.DeadlineExceeded
@@ -184,4 +244,5 @@ func collectUsage(readCtx context.Context, api API, store Store, ledger *Ledger,
 	} else {
 		row.SampleState = "collecting"
 	}
+	return cutShort
 }

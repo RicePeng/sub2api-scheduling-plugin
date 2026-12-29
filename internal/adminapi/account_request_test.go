@@ -3,11 +3,13 @@ package adminapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestAccountModelsAcceptStringAndObjectEntries(t *testing.T) {
@@ -55,8 +57,48 @@ func TestRunAccountRequestSendsPromptAndReturnsHTML(t *testing.T) {
 	client := New(server.URL, "key", 5*time.Second)
 	defer client.Close()
 	result, err := client.RunAccountRequest(context.Background(), 7, AccountRequest{Model: "gpt-5", Prompt: "draw a pelican"})
-	if err != nil || gotModel != "gpt-5" || gotPrompt != "draw a pelican" || result.Model != "gpt-5" || result.HTML != payload {
+	if err != nil || gotModel != "gpt-5" || gotPrompt != "draw a pelican" || result.Model != "gpt-5" || result.HTML != payload ||
+		result.Format != "html" || result.Text != "" || result.Usage != nil {
 		t.Fatalf("request=%+v result=%+v error=%v", gotModel, result, err)
+	}
+}
+
+func TestCustomReplyKeepsConfirmedTextAndExplicitUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name, text, format string
+		notice             bool
+	}{
+		{"plain", "OK", "text", false},
+		{"json with embedded HTML", `{"answer":"<html>not a preview</html>"}`, "json", false},
+		{"partial HTML", "<!doctype html><html><body>unfinished", "text", true},
+		{"bounded multibyte text", strings.Repeat("词", AccountRequestMaxHTML/3+1), "text", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/admin/accounts/7" {
+					fmt.Fprint(w, `{"code":0,"data":{"id":7,"type":"apikey","platform":"openai","extra":{"openai_responses_supported":false}}}`)
+					return
+				}
+				if r.URL.Path != "/admin/accounts/7/test" || r.Method != http.MethodPost {
+					t.Errorf("unexpected endpoint %s", r.URL.Path)
+				}
+				event, _ := json.Marshal(map[string]string{"type": "content", "text": tc.text})
+				fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n", event, `{"type":"test_complete","success":true,"usage":{"prompt_tokens":10,"completion_tokens":0}}`)
+			}))
+			defer server.Close()
+			c := New(server.URL, "test", 5*time.Second)
+			defer c.Close()
+			result, err := c.RunAccountRequest(t.Context(), 7, AccountRequest{Model: "text", Prompt: "hello"})
+			if err != nil || result.Format != tc.format || result.HTML != "" || (result.Notice != "") != tc.notice ||
+				!utf8.ValidString(result.Text) || len(result.Text) > AccountRequestMaxHTML ||
+				!strings.HasPrefix(tc.text, result.Text) || len(result.Text) < min(len(tc.text), AccountRequestMaxHTML-3) {
+				t.Fatalf("unexpected reply: err=%v, format=%q, bytes=%d, notice=%q", err, result.Format, len(result.Text), result.Notice)
+			}
+			if result.Usage == nil || result.Usage.InputTokens == nil || *result.Usage.InputTokens != 10 ||
+				result.Usage.OutputTokens == nil || *result.Usage.OutputTokens != 0 || result.Usage.TotalTokens != nil {
+				t.Fatalf("wrong usage: %+v", result.Usage)
+			}
+		})
 	}
 }
 
@@ -166,7 +208,7 @@ func TestInterruptedResponseCannotBeReportedAsSuccessful(t *testing.T) {
 	client := New(server.URL, "key", time.Second)
 	defer client.Close()
 	result, err := client.RunAccountRequest(context.Background(), 7, AccountRequest{Model: "test", Prompt: "test"})
-	if err == nil || result.HTML != "" {
+	if err == nil || result.HTML != "" || result.Text != "" {
 		t.Fatal("incomplete stream produced a successful preview")
 	}
 }

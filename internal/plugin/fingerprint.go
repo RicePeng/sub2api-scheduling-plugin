@@ -27,6 +27,7 @@ func (s *Server) runFingerprint(ctx context.Context, c config.Config, client *ad
 	}
 	model := request.Model
 	outputs := make([]lmfpd.Output, 0, len(challenges))
+	var usage *adminapi.RequestUsage
 	for i, challenge := range challenges {
 		if ctx.Err() != nil {
 			return nil, errors.New("指纹检测已中止，请核对已产生的用量")
@@ -45,6 +46,11 @@ func (s *Server) runFingerprint(ctx context.Context, c config.Config, client *ad
 		}
 		// Pin the request ID, even if the host reports a different mapped name.
 		model = reply.RequestedModel
+		if i == 0 {
+			usage = reply.Usage
+		} else {
+			usage = combinedUsage(usage, reply.Usage)
+		}
 		// Apply the SDK's minimum before spending quota on another challenge.
 		minimum := max(80, int(math.Ceil(float64(challenge.ExpectedCount)*0.55)))
 		if n := len(lmfpd.ParseNumbers(reply.Text)); n < minimum {
@@ -54,6 +60,9 @@ func (s *Server) runFingerprint(ctx context.Context, c config.Config, client *ad
 		s.requestMu.Lock()
 		s.requestState.Model = model
 		s.requestState.Completed = len(outputs)
+		if len(outputs) == len(challenges) {
+			s.requestState.Usage = usage
+		}
 		s.requestMu.Unlock()
 	}
 	analysis, err := detector.Analyze(outputs, false)

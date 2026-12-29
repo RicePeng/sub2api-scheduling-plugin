@@ -32,6 +32,9 @@ type API interface {
 }
 
 type AccountStatus struct {
+	MaintenanceUntil         int64    `json:"maintenance_until,omitempty"`
+	SchedulingScore          *float64 `json:"scheduling_score,omitempty"`
+	callable                 bool
 	ID                       int64                   `json:"id"`
 	Name                     string                  `json:"name"`
 	Platform                 string                  `json:"platform"`
@@ -193,6 +196,7 @@ type QualityWindowHistory struct {
 }
 
 func (row *AccountStatus) clearUsage() {
+	row.SchedulingScore = nil
 	row.Requests, row.InputTokens, row.CacheCreationTokens, row.CacheReadTokens = 0, 0, 0, 0
 	row.OutputTokens, row.TotalTokens, row.TotalCost, row.ActualCost, row.AverageDurationMs = 0, 0, 0, 0, nil
 	row.MinInputTokens, row.ExcludedSmallRequests, row.ExcludedUnknownRequests = 0, 0, 0
@@ -248,23 +252,33 @@ type Status struct {
 }
 
 type AccountRequestStatus struct {
-	AccountID   int64              `json:"account_id"`
-	Token       string             `json:"token"`
-	State       string             `json:"state"`
-	Model       string             `json:"model,omitempty"`
-	Mode        string             `json:"mode,omitempty"`
-	Samples     int                `json:"samples,omitempty"`
-	Completed   int                `json:"completed,omitempty"`
-	Fingerprint *FingerprintResult `json:"fingerprint,omitempty"`
-	HTML        string             `json:"html,omitempty"`
-	Error       string             `json:"error,omitempty"`
-	StartedAt   time.Time          `json:"started_at"`
-	EndedAt     *time.Time         `json:"ended_at,omitempty"`
+	AccountID           int64                   `json:"account_id"`
+	Token               string                  `json:"token"`
+	State               string                  `json:"state"`
+	Model               string                  `json:"model,omitempty"`
+	Mode                string                  `json:"mode,omitempty"`
+	Samples             int                     `json:"samples,omitempty"`
+	Completed           int                     `json:"completed,omitempty"`
+	Fingerprint         *FingerprintResult      `json:"fingerprint,omitempty"`
+	PreviousFingerprint *FingerprintResult      `json:"previous_fingerprint,omitempty"`
+	Models              []adminapi.AccountModel `json:"models,omitempty"`
+	Text                string                  `json:"text,omitempty"`
+	Format              string                  `json:"format,omitempty"`
+	Notice              string                  `json:"notice,omitempty"`
+	DurationMs          int64                   `json:"duration_ms,omitempty"`
+	Usage               *adminapi.RequestUsage  `json:"usage,omitempty"`
+	HTML                string                  `json:"html,omitempty"`
+	Error               string                  `json:"error,omitempty"`
+	StartedAt           time.Time               `json:"started_at"`
+	EndedAt             *time.Time              `json:"ended_at,omitempty"`
 }
 
 // FingerprintResult contains only the ranking. The challenge and reply never
 // enter the status snapshot, monitoring history or persistent configuration.
 type FingerprintResult struct {
+	Model       string             `json:"model,omitempty"`
+	Samples     int                `json:"samples,omitempty"`
+	CheckedAt   time.Time          `json:"checked_at,omitempty"`
 	Matches     []FingerprintMatch `json:"matches"`
 	Confidence  *float64           `json:"confidence,omitempty"`
 	BankVersion string             `json:"bank_version"`
@@ -323,56 +337,59 @@ type SwitchDecision struct {
 }
 
 type ActionRecord struct {
-	AccountID           int64                         `json:"account_id"`
-	AdminURL            string                        `json:"admin_url"`
-	Executor            string                        `json:"executor"`
-	Action              string                        `json:"action"`
-	Phase               string                        `json:"phase"`
-	OriginalPriority    int                           `json:"original_priority"`
-	TargetPriority      int                           `json:"target_priority"`
-	OriginalSchedulable bool                          `json:"original_schedulable"`
-	OriginalStatus      string                        `json:"original_status"`
-	AppliedAt           time.Time                     `json:"applied_at"`
-	Policy              config.Rule                   `json:"policy"`
-	WindowMinutes       int                           `json:"window_minutes"`
-	TargetSchedulable   bool                          `json:"target_schedulable"`
-	Platform            string                        `json:"platform,omitempty"`
-	Group               string                        `json:"group,omitempty"`
-	PendingField        string                        `json:"pending_field,omitempty"`
-	PendingPriority     int                           `json:"pending_priority,omitempty"`
-	PendingSchedulable  bool                          `json:"pending_schedulable"`
-	HoldUntil           *time.Time                    `json:"hold_until,omitempty"`
-	LastBadSample       string                        `json:"last_bad_sample,omitempty"`
-	LastQualityWindow   string                        `json:"last_quality_window,omitempty"`
-	QualityTracks       map[string]legacyQualityTrack `json:"quality_tracks,omitempty"`
-	QualityScope        string                        `json:"quality_scope,omitempty"`
-	QualityLegacyAnchor string                        `json:"quality_legacy_anchor,omitempty"`
-	QualityHistoryRetry *qualityHistoryRetry          `json:"quality_history_retry,omitempty"`
-	QualityEvaluatedAt  *time.Time                    `json:"quality_evaluated_at,omitempty"`
-	QualityReason       string                        `json:"quality_reason,omitempty"`
-	FailureKind         string                        `json:"failure_kind,omitempty"`
-	FailureCount        int                           `json:"failure_count"`
-	RecoveryFailures    int                           `json:"recovery_failures"`
-	LastFailureAt       *time.Time                    `json:"last_failure_at,omitempty"`
-	AccountFault        bool                          `json:"account_fault"`
-	LastTemporaryState  string                        `json:"last_temporary_state,omitempty"`
-	RecoveryStartedAt   *time.Time                    `json:"recovery_started_at,omitempty"`
-	RecoveryDeadline    *time.Time                    `json:"recovery_deadline,omitempty"`
-	BadWindows          int                           `json:"bad_windows"`
-	GoodWindows         int                           `json:"good_windows"`
-	DegradationLevel    int                           `json:"degradation_level"`
-	RecoveryTrial       bool                          `json:"recovery_trial"`
-	FallbackPending     bool                          `json:"fallback_pending,omitempty"`
-	TemporaryFailures   int                           `json:"temporary_failures"`
-	RecoveryAttempts    int                           `json:"recovery_attempts"`
-	LastRecoveryAttempt time.Time                     `json:"last_recovery_attempt,omitempty"`
-	NextRetryAt         *time.Time                    `json:"next_retry_at,omitempty"`
-	StatusSince         time.Time                     `json:"status_since,omitempty"`
-	SampleSince         *time.Time                    `json:"sample_since,omitempty"`
-	Reason              string                        `json:"reason,omitempty"`
-	LastState           string                        `json:"last_state,omitempty"`
-	RecoveryFailureKind string                        `json:"recovery_failure_kind,omitempty"`
-	RecoveryFailureAt   *time.Time                    `json:"recovery_failure_at,omitempty"`
+	LastQualifiedRequests int                           `json:"last_qualified_requests,omitempty"`
+	Preferred             bool                          `json:"preferred,omitempty"`
+	LeadRounds            int                           `json:"lead_rounds,omitempty"`
+	AccountID             int64                         `json:"account_id"`
+	AdminURL              string                        `json:"admin_url"`
+	Executor              string                        `json:"executor"`
+	Action                string                        `json:"action"`
+	Phase                 string                        `json:"phase"`
+	OriginalPriority      int                           `json:"original_priority"`
+	TargetPriority        int                           `json:"target_priority"`
+	OriginalSchedulable   bool                          `json:"original_schedulable"`
+	OriginalStatus        string                        `json:"original_status"`
+	AppliedAt             time.Time                     `json:"applied_at"`
+	Policy                config.Rule                   `json:"policy"`
+	WindowMinutes         int                           `json:"window_minutes,omitempty"`
+	TargetSchedulable     bool                          `json:"target_schedulable"`
+	Platform              string                        `json:"platform,omitempty"`
+	Group                 string                        `json:"group,omitempty"`
+	PendingField          string                        `json:"pending_field,omitempty"`
+	PendingPriority       int                           `json:"pending_priority,omitempty"`
+	PendingSchedulable    bool                          `json:"pending_schedulable,omitempty"`
+	HoldUntil             *time.Time                    `json:"hold_until,omitempty"`
+	LastBadSample         string                        `json:"last_bad_sample,omitempty"`
+	LastQualityWindow     string                        `json:"last_quality_window,omitempty"`
+	QualityTracks         map[string]legacyQualityTrack `json:"quality_tracks,omitempty"`
+	QualityScope          string                        `json:"quality_scope,omitempty"`
+	QualityLegacyAnchor   string                        `json:"quality_legacy_anchor,omitempty"`
+	QualityHistoryRetry   *qualityHistoryRetry          `json:"quality_history_retry,omitempty"`
+	QualityEvaluatedAt    *time.Time                    `json:"quality_evaluated_at,omitempty"`
+	QualityReason         string                        `json:"quality_reason,omitempty"`
+	FailureKind           string                        `json:"failure_kind,omitempty"`
+	FailureCount          int                           `json:"failure_count,omitempty"`
+	RecoveryFailures      int                           `json:"recovery_failures,omitempty"`
+	LastFailureAt         *time.Time                    `json:"last_failure_at,omitempty"`
+	AccountFault          bool                          `json:"account_fault,omitempty"`
+	LastTemporaryState    string                        `json:"last_temporary_state,omitempty"`
+	RecoveryStartedAt     *time.Time                    `json:"recovery_started_at,omitempty"`
+	RecoveryDeadline      *time.Time                    `json:"recovery_deadline,omitempty"`
+	BadWindows            int                           `json:"bad_windows,omitempty"`
+	GoodWindows           int                           `json:"good_windows,omitempty"`
+	DegradationLevel      int                           `json:"degradation_level,omitempty"`
+	RecoveryTrial         bool                          `json:"recovery_trial,omitempty"`
+	FallbackPending       bool                          `json:"fallback_pending,omitempty"`
+	TemporaryFailures     int                           `json:"temporary_failures,omitempty"`
+	RecoveryAttempts      int                           `json:"recovery_attempts,omitempty"`
+	LastRecoveryAttempt   time.Time                     `json:"last_recovery_attempt,omitzero"`
+	NextRetryAt           *time.Time                    `json:"next_retry_at,omitempty"`
+	StatusSince           time.Time                     `json:"status_since,omitzero"`
+	SampleSince           *time.Time                    `json:"sample_since,omitempty"`
+	Reason                string                        `json:"reason,omitempty"`
+	LastState             string                        `json:"last_state,omitempty"`
+	RecoveryFailureKind   string                        `json:"recovery_failure_kind,omitempty"`
+	RecoveryFailureAt     *time.Time                    `json:"recovery_failure_at,omitempty"`
 }
 
 type Ledger struct {
@@ -401,22 +418,23 @@ type ConfigAuditDiff struct {
 }
 
 type Engine struct {
-	mu                 sync.RWMutex
-	cycleMu            sync.Mutex
-	cfg                config.Config
-	seq                uint64
-	store              Store
-	cycleCancel        context.CancelFunc
-	wake               chan struct{}
-	status             Status
-	pendingCount       int
-	newAPI             func(config.Config) API
-	clock              func() time.Time
-	clearEvents        bool
-	switches           switchTracker   // Accessed only while cycleMu is held.
-	preview            *previewSession // Accessed only while cycleMu is held.
-	feishu             feishuNotifier
-	pendingConfigAudit *ConfigAuditEntry
+	mu                          sync.RWMutex
+	cycleMu                     sync.Mutex
+	nextIdentityID, nextUsageID int64 // Session-local read cursors, guarded by cycleMu.
+	cfg                         config.Config
+	seq                         uint64
+	store                       Store
+	cycleCancel                 context.CancelFunc
+	wake                        chan struct{}
+	status                      Status
+	pendingCount                int
+	newAPI                      func(config.Config) API
+	clock                       func() time.Time
+	clearEvents                 bool
+	switches                    switchTracker   // Accessed only while cycleMu is held.
+	preview                     *previewSession // Accessed only while cycleMu is held.
+	feishu                      feishuNotifier
+	pendingConfigAudit          []ConfigAuditEntry
 }
 
 func New(version, hostname string) *Engine {
@@ -559,7 +577,21 @@ func (e *Engine) Apply(c config.Config) error {
 			row.State, row.Reason, row.RecoveryAt, row.Availability, row.Error = "observing", "", nil, "", ""
 		}
 	}
-	e.pendingConfigAudit = configAuditChanges(e.cfg, c, e.status.Hostname, e.clock().UTC())
+	if !sameConnection(e.cfg, c) ||
+		e.cfg.AutomationEnabled != c.AutomationEnabled || e.cfg.PreviewMode != c.PreviewMode ||
+		!slices.Equal(e.cfg.AccountIDs, c.AccountIDs) {
+		e.nextIdentityID, e.nextUsageID = 0, 0
+	}
+	// Do not report a process restart as a bulk import, or carry pending
+	// entries over to another management server.
+	if e.cfg.AdminURL != c.AdminURL || e.cfg.ExecutorHostname != c.ExecutorHostname {
+		e.pendingConfigAudit = nil
+	} else if entry := configAuditChanges(e.cfg, c, e.status.Hostname, e.clock().UTC()); entry != nil {
+		e.pendingConfigAudit = append(e.pendingConfigAudit, *entry)
+		if len(e.pendingConfigAudit) > 50 {
+			e.pendingConfigAudit = e.pendingConfigAudit[len(e.pendingConfigAudit)-50:]
+		}
+	}
 	if !c.PreviewMode {
 		e.preview = nil
 	} else if !e.cfg.PreviewMode || c.AdminURL != e.cfg.AdminURL || c.ExecutorHostname != e.cfg.ExecutorHostname {
@@ -755,17 +787,17 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		maps.Copy(ledger.Records, realLedger.Records)
 		s.Events, s.ConfigAudit = realLedger.Events, realLedger.ConfigAudit
 	}
-	if ledgerOK && !previewMode {
-		entry := e.pendingConfigAudit
-		e.pendingConfigAudit = nil
-		if entry != nil {
-			appendConfigAudit(ledger, entry, now)
-			if err := save(ctx, store, ledger); err != nil {
-				s.Error = joinError(s.Error, err.Error())
-				ledgerOK = false
-			} else {
-				s.ConfigAudit = append([]ConfigAuditEntry{}, ledger.ConfigAudit...)
-			}
+	if ledgerOK && !previewMode && executor && len(e.pendingConfigAudit) != 0 {
+		for i := range e.pendingConfigAudit {
+			entry := &e.pendingConfigAudit[i]
+			appendConfigAudit(ledger, entry, entry.Time)
+		}
+		if err := save(ctx, store, ledger); err != nil {
+			s.Error = joinError(s.Error, err.Error())
+			ledgerOK = false
+		} else {
+			e.pendingConfigAudit = nil
+			s.ConfigAudit = append([]ConfigAuditEntry{}, ledger.ConfigAudit...)
 		}
 	}
 	if ledgerOK && executor && c.AutomationEnabled && ledger.SamplingSince.IsZero() {
@@ -805,13 +837,9 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 	} else {
 		s.OverallState, s.OverallReason = "idle", "监控未启动"
 	}
-	var rates map[int64]*adminapi.RateSnapshot
-	var rateErr error
-	readCtx, stopReading := context.WithTimeout(ctx, time.Duration(c.CycleCollectionSeconds)*time.Second)
+	cycleBudget := time.Duration(c.CycleCollectionSeconds) * time.Second
+	readCtx, stopReading := context.WithTimeout(ctx, cycleBudget)
 	defer stopReading()
-	if c.UpstreamRatesEnabled {
-		rates, rateErr = api.Rates(readCtx)
-	}
 	selected := map[int64]bool{}
 	ids := append([]int64{}, c.AccountIDs...)
 	for _, id := range ids {
@@ -827,10 +855,25 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		settings[setting.AccountID] = setting
 	}
 	accountBudget := time.Duration(c.AccountCollectionSeconds) * time.Second
-	reads := readAccounts(readCtx, source, ids, accountBudget)
+	var rateBudget time.Duration
+	if c.UpstreamRatesEnabled {
+		rateBudget = min(time.Duration(c.TimeoutSeconds)*time.Second, cycleBudget/2)
+	}
+	identityOrder := readOrder(ids, e.nextIdentityID)
+	identityCtx := readCtx
+	if s.SamplingActive && previous.Collection != nil && previous.Collection.SkippedAccounts > 0 &&
+		(e.nextIdentityID != 0 || e.nextUsageID != 0) {
+		// On a catch-up round, leave time to sample the accounts that do
+		// respond even if other identity lookups are still blocked.
+		var stopIdentity context.CancelFunc
+		identityCtx, stopIdentity = context.WithTimeout(readCtx, cycleBudget*3/4)
+		defer stopIdentity()
+	}
+	reads, rates, rateErr := readAccounts(identityCtx, source, ids, identityOrder, accountBudget, rateBudget)
 	if ctx.Err() != nil {
 		return
 	}
+	e.nextIdentityID = nextReadID(ids, identityOrder, func(i int) bool { return reads[i].skipped })
 	items := make([]*managedAccount, 0, len(ids))
 	unknownPlatforms := map[string]bool{}
 	identityComplete := true
@@ -843,6 +886,7 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		setting := accountSetting(settings, id)
 		item := &managedAccount{setting: setting, selected: selected[id], snapshot: rates[id], collectionElapsed: read.elapsed, row: AccountStatus{ID: id, Group: setting.Group, Fallback: setting.Fallback, RateMode: setting.RateMode, FixedRate: setting.FixedRate, DesiredSchedulable: setting.DesiredSchedulable,
 			State: "unknown", UpdatedAt: now}}
+		item.row.MaintenanceUntil = setting.MaintenanceUntil
 		row := &item.row
 		items = append(items, item)
 		if err != nil {
@@ -890,9 +934,9 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 		if row.Availability != "" {
 			row.State, row.Reason = "unavailable", row.Availability
 		}
-		if rateErr != nil {
+		if rateErr != nil && setting.RateMode != "fixed" {
 			row.Error = rateErr.Error()
-			if errors.Is(rateErr, context.DeadlineExceeded) && setting.RateMode != "fixed" && groupRank(setting.Group) < len(callGroups) {
+			if errors.Is(rateErr, context.DeadlineExceeded) && groupRank(setting.Group) < len(callGroups) {
 				unknownPlatforms[a.Platform] = true
 			}
 		}
@@ -937,15 +981,20 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 	}
 	if s.SamplingActive {
 		// Only reads run concurrently. Reconcile results in configured order before any writes.
-		parallelReads(len(items), func(i int) {
-			item := items[i]
+		usageOrder := readOrder(ids, e.nextUsageID)
+		parallelReads(len(items), func(job int) {
+			attempt := &usageOrder[job]
+			item := items[attempt.index]
 			if item.readOK && item.selected && item.account.Type == "apikey" {
-				collectUsage(readCtx, api, store, ledger, ledgerOK, c, item, now, accountBudget)
+				attempt.cutShort = collectUsage(readCtx, api, store, ledger, ledgerOK, c, item, now, accountBudget)
 			}
 		})
 		if ctx.Err() != nil {
 			return
 		}
+		e.nextUsageID = nextReadID(ids, usageOrder, func(i int) bool {
+			return items[i].readOK && items[i].row.SampleState == "skipped"
+		})
 		for _, item := range items {
 			if !item.selected {
 				continue
@@ -1058,6 +1107,8 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 				}
 			}
 		}
+		item.row.callable = item.readOK && item.account.Type == "apikey" && item.setting.Group != "temporary" &&
+			item.setting.MaintenanceUntil <= now.Unix() && item.account.Active(now) && item.row.Schedulable
 		s.Accounts = append(s.Accounts, item.row)
 	}
 	if simulation != nil {
@@ -1093,7 +1144,7 @@ func (e *Engine) Cycle(parent context.Context, now time.Time) {
 			s.Metrics.History, s.SnapshotError = loadMonitoringHistory(ctx, hostStore, c, s.Metrics, capture, now)
 		}
 		if !previewMode && ctx.Err() == nil {
-			e.feishu.observe(parent, c, s, ledger, ledgerOK, e.clock().UTC())
+			e.feishu.observe(parent, c, s, ledger, ledgerOK, e.clock().UTC(), hostStore)
 		}
 	}
 	if len(c.AccountIDs) == 0 && len(ledger.Records) == 0 {
@@ -1181,6 +1232,23 @@ func configAuditChanges(previous, current config.Config, executor string, now ti
 	add("系统", "自动管理", strconv.FormatBool(previous.AutomationEnabled), strconv.FormatBool(current.AutomationEnabled))
 	add("系统", "调度预演", strconv.FormatBool(previous.PreviewMode), strconv.FormatBool(current.PreviewMode))
 	add("系统", "飞书通知", strconv.FormatBool(previous.FeishuNotifyEnabled), strconv.FormatBool(current.FeishuNotifyEnabled))
+	add("飞书", "恢复通知", strconv.FormatBool(previous.FeishuNotifyRecovery), strconv.FormatBool(current.FeishuNotifyRecovery))
+	add("飞书", "调度切换", strconv.FormatBool(previous.FeishuNotifySwitch), strconv.FormatBool(current.FeishuNotifySwitch))
+	add("飞书", "平台无可用账号", strconv.FormatBool(previous.FeishuNotifyUnavailable), strconv.FormatBool(current.FeishuNotifyUnavailable))
+	add("飞书", "每日汇总", strconv.FormatBool(previous.FeishuDailySummary), strconv.FormatBool(current.FeishuDailySummary))
+	add("飞书", "汇总整点（北京时间）", strconv.Itoa(previous.FeishuSummaryHour), strconv.Itoa(current.FeishuSummaryHour))
+	beforeAccounts, afterAccounts := accountAuditSettings(previous), accountAuditSettings(current)
+	for _, id := range slices.Sorted(maps.Keys(beforeAccounts)) {
+		after, ok := afterAccounts[id]
+		if !ok {
+			after = "移出监控"
+		}
+		add(fmt.Sprintf("账号 #%d", id), "调度设置", beforeAccounts[id], after)
+		delete(afterAccounts, id)
+	}
+	for _, id := range slices.Sorted(maps.Keys(afterAccounts)) {
+		add(fmt.Sprintf("账号 #%d", id), "加入监控", "未监控", afterAccounts[id])
+	}
 	add("质量等级", "优秀", qualityThresholdText(previous.Rule.QualityGrades.Healthy), qualityThresholdText(current.Rule.QualityGrades.Healthy))
 	add("质量等级", "良好", qualityThresholdText(previous.Rule.QualityGrades.Good), qualityThresholdText(current.Rule.QualityGrades.Good))
 	add("质量等级", "一般", qualityThresholdText(previous.Rule.QualityGrades.Fair), qualityThresholdText(current.Rule.QualityGrades.Fair))
@@ -1192,6 +1260,9 @@ func configAuditChanges(previous, current config.Config, executor string, now ti
 	}
 	platforms := map[string]bool{}
 	for _, c := range []config.Config{previous, current} {
+		for platform := range c.PlatformScheduling {
+			platforms[platform] = true
+		}
 		for platform := range c.PlatformQualityGrades {
 			platforms[platform] = true
 		}
@@ -1207,6 +1278,7 @@ func configAuditChanges(previous, current config.Config, executor string, now ti
 	}
 	for _, platform := range slices.Sorted(maps.Keys(platforms)) {
 		scope := "平台 " + platform
+		add(scope, "调度策略", schedulingAuditText(previous.Scheduling(platform)), schedulingAuditText(current.Scheduling(platform)))
 		add(scope, "托底次数", strconv.Itoa(previous.FallbackLimit(platform)), strconv.Itoa(current.FallbackLimit(platform)))
 		before, after := previous.GroupRule(platform, "general").QualityGrades, current.GroupRule(platform, "general").QualityGrades
 		add(scope, "优秀", qualityThresholdText(before.Healthy), qualityThresholdText(after.Healthy))
@@ -1244,17 +1316,81 @@ func instantEvictionText(rule config.Rule) string {
 }
 
 func ruleAuditText(rule config.Rule) string {
-	return fmt.Sprintf("门槛=%d/异常窗口=%d/重试=%ds/窗口=%ds", rule.MinInputTokens, rule.TriggerSamples,
-		rule.CooldownSeconds, rule.QualityWindowSeconds)
+	return fmt.Sprintf("门槛=%d/异常窗口=%d/重试=%ds/窗口=%ds/倍率上限=%g/独占倍率<%g/独占缓存≥%g%%/独占首字≤%gms",
+		rule.MinInputTokens, rule.TriggerSamples, rule.CooldownSeconds, rule.QualityWindowSeconds, rule.MaxRateMultiplier,
+		rule.ExclusiveRateBelow, rule.ExclusiveMinCacheRatio*100, rule.ExclusiveMaxAverageFirstTokenMs)
+}
+
+func schedulingAuditText(p config.SchedulingPolicy) string {
+	strategy := "分组"
+	if p.Strategy == "score" {
+		strategy = "综合评分"
+	}
+	return fmt.Sprintf("%s，最低 %d 个，切换 %d 轮，恢复 %d 窗", strategy, p.MinimumAvailable, p.SwitchRounds, p.RecoveryWindows)
+}
+
+func accountAuditSettings(c config.Config) map[int64]string {
+	settings := make(map[int64]config.AccountSetting, len(c.AccountSettings))
+	for _, setting := range c.AccountSettings {
+		settings[setting.AccountID] = setting
+	}
+	rows := make(map[int64]string, len(c.AccountIDs))
+	for _, id := range c.AccountIDs {
+		setting := accountSetting(settings, id)
+		value := setting.Group + " · 上游倍率"
+		if setting.RateMode == "fixed" && setting.FixedRate != nil {
+			value = fmt.Sprintf("%s · 固定 %g", setting.Group, *setting.FixedRate)
+		}
+		if setting.Fallback {
+			value += " · 托底"
+		}
+		if setting.DesiredSchedulable != nil {
+			if *setting.DesiredSchedulable {
+				value += " · 允许调度"
+			} else {
+				value += " · 人工停用"
+			}
+		}
+		if setting.MaintenanceUntil > 0 {
+			value += " · 维护至 " + time.Unix(setting.MaintenanceUntil, 0).UTC().Format(time.RFC3339)
+		}
+		rows[id] = value
+	}
+	return rows
 }
 
 var errManagementPersistence = errors.New("无法保存管理记录，已停止后续写操作")
 
+// The host caps each KV value at 256 KiB. Events are oldest first, audits
+// newest first. Retire only whole history entries, never recovery records.
+const maxLedgerBytes = 256 * 1024
+
 func save(ctx context.Context, store Store, ledger *Ledger) error {
 	raw, err := json.Marshal(ledger)
-	if err != nil || store.Set(ctx, "actions", raw) != nil {
+	snapshot := *ledger
+	if len(raw) > maxLedgerBytes {
+		for excess := len(raw) - maxLedgerBytes; excess > 0; {
+			last := len(snapshot.ConfigAudit) - 1
+			var oldest any
+			switch {
+			case last >= 0 && (len(snapshot.Events) == 0 || snapshot.ConfigAudit[last].Time.Before(snapshot.Events[0].Time)):
+				oldest = snapshot.ConfigAudit[last]
+				snapshot.ConfigAudit = snapshot.ConfigAudit[:last]
+			case len(snapshot.Events) > 0:
+				oldest = snapshot.Events[0]
+				snapshot.Events = snapshot.Events[1:]
+			default:
+				return errManagementPersistence
+			}
+			entry, _ := json.Marshal(oldest)
+			excess -= len(entry)
+		}
+		raw, err = json.Marshal(&snapshot)
+	}
+	if err != nil || len(raw) > maxLedgerBytes || store.Set(ctx, "actions", raw) != nil {
 		return errManagementPersistence
 	}
+	ledger.Events, ledger.ConfigAudit = snapshot.Events, snapshot.ConfigAudit
 	return nil
 }
 

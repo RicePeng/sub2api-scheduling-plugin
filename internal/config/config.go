@@ -86,6 +86,7 @@ const MaxMinInputTokens int64 = 1000000000
 // AccountSetting contains plugin-owned scheduling metadata for one monitored
 // account. The host account itself is never mutated by configuration writes.
 type AccountSetting struct {
+	MaintenanceUntil   int64    `json:"maintenance_until,omitempty"`
 	AccountID          int64    `json:"account_id"`
 	Group              string   `json:"group"`
 	Fallback           bool     `json:"fallback,omitempty"`
@@ -96,6 +97,36 @@ type AccountSetting struct {
 }
 
 const RequestModeDubias = "dubias"
+const RequestModeModels = "models"
+
+type StatisticsRequest struct {
+	Token string `json:"token"`
+	Days  int    `json:"days"`
+}
+
+type SchedulingPolicy struct {
+	Strategy         string `json:"strategy"`
+	MinimumAvailable int    `json:"minimum_available"`
+	SwitchRounds     int    `json:"switch_rounds"`
+	RecoveryWindows  int    `json:"recovery_windows"`
+}
+
+func (c Config) Scheduling(platform string) SchedulingPolicy {
+	p := c.PlatformScheduling[platform]
+	if p.Strategy == "" {
+		p.Strategy = "group"
+	}
+	if p.MinimumAvailable == 0 {
+		p.MinimumAvailable = 1
+	}
+	if p.SwitchRounds == 0 {
+		p.SwitchRounds = 1
+	}
+	if p.RecoveryWindows == 0 {
+		p.RecoveryWindows = 1
+	}
+	return p
+}
 
 // AccountRequest is submitted through the config bridge. The normalized
 // configuration retains only a receipt token, never a replayable command.
@@ -114,39 +145,50 @@ func (r AccountRequest) IsCommand() bool {
 }
 
 type Config struct {
-	AdminURL                 string                     `json:"admin_url"`
-	AdminAPIKey              string                     `json:"admin_api_key"`
-	AccountIDs               []int64                    `json:"account_ids"`
-	PollSeconds              int                        `json:"poll_seconds"`
-	WindowMinutes            int                        `json:"window_minutes"`
-	TimeoutSeconds           int                        `json:"timeout_seconds"`
-	AccountCollectionSeconds int                        `json:"account_collection_seconds"`
-	CycleCollectionSeconds   int                        `json:"cycle_collection_seconds"`
-	FeishuNotifyEnabled      bool                       `json:"feishu_notify_enabled"`
-	FeishuAppID              string                     `json:"feishu_app_id,omitempty"`
-	FeishuAppSecret          string                     `json:"feishu_app_secret,omitempty"`
-	FeishuReceiveIDType      string                     `json:"feishu_receive_id_type"`
-	FeishuReceiveID          string                     `json:"feishu_receive_id,omitempty"`
-	FeishuCooldownSeconds    int                        `json:"feishu_cooldown_seconds"`
-	FeishuWebhook            string                     `json:"feishu_webhook,omitempty"`
-	FeishuWebhookSecret      string                     `json:"feishu_webhook_secret,omitempty"`
-	FeishuSecret             string                     `json:"feishu_secret,omitempty"`
-	UpstreamRatesEnabled     bool                       `json:"upstream_rates_enabled"`
-	AutomationEnabled        bool                       `json:"automation_enabled"`
-	PreviewMode              bool                       `json:"preview_mode"`
-	ExecutorHostname         string                     `json:"executor_hostname"`
-	AccountSettings          []AccountSetting           `json:"account_settings"`
-	GroupPriorities          map[string]int             `json:"group_priorities"`
-	GroupRules               map[string]Rule            `json:"group_rules"`
-	PlatformGroupPriorities  map[string]map[string]int  `json:"platform_group_priorities"`
-	PlatformGroupRules       map[string]map[string]Rule `json:"platform_group_rules"`
-	PlatformQualityGrades    map[string]QualityGrades   `json:"platform_quality_grades,omitempty"`
-	PlatformFallbackLimit    map[string]int             `json:"platform_fallback_limit,omitempty"`
-	Rule                     Rule                       `json:"rule"`
-	AccountRequest           AccountRequest             `json:"account_request,omitzero"`
+	AdminURL                 string                      `json:"admin_url"`
+	AdminAPIKey              string                      `json:"admin_api_key"`
+	AccountIDs               []int64                     `json:"account_ids"`
+	PollSeconds              int                         `json:"poll_seconds"`
+	WindowMinutes            int                         `json:"window_minutes"`
+	TimeoutSeconds           int                         `json:"timeout_seconds"`
+	AccountCollectionSeconds int                         `json:"account_collection_seconds"`
+	CycleCollectionSeconds   int                         `json:"cycle_collection_seconds"`
+	FeishuNotifyEnabled      bool                        `json:"feishu_notify_enabled"`
+	FeishuNotifyRecovery     bool                        `json:"feishu_notify_recovery,omitempty"`
+	FeishuNotifySwitch       bool                        `json:"feishu_notify_switch,omitempty"`
+	FeishuNotifyUnavailable  bool                        `json:"feishu_notify_unavailable,omitempty"`
+	FeishuDailySummary       bool                        `json:"feishu_daily_summary,omitempty"`
+	FeishuSummaryHour        int                         `json:"feishu_summary_hour"`
+	FeishuAppID              string                      `json:"feishu_app_id,omitempty"`
+	FeishuAppSecret          string                      `json:"feishu_app_secret,omitempty"`
+	FeishuReceiveIDType      string                      `json:"feishu_receive_id_type"`
+	FeishuReceiveID          string                      `json:"feishu_receive_id,omitempty"`
+	FeishuCooldownSeconds    int                         `json:"feishu_cooldown_seconds"`
+	FeishuWebhook            string                      `json:"feishu_webhook,omitempty"`
+	FeishuWebhookSecret      string                      `json:"feishu_webhook_secret,omitempty"`
+	FeishuSecret             string                      `json:"feishu_secret,omitempty"`
+	UpstreamRatesEnabled     bool                        `json:"upstream_rates_enabled"`
+	AutomationEnabled        bool                        `json:"automation_enabled"`
+	PreviewMode              bool                        `json:"preview_mode"`
+	ExecutorHostname         string                      `json:"executor_hostname"`
+	AccountSettings          []AccountSetting            `json:"account_settings"`
+	GroupPriorities          map[string]int              `json:"group_priorities"`
+	GroupRules               map[string]Rule             `json:"group_rules"`
+	PlatformGroupPriorities  map[string]map[string]int   `json:"platform_group_priorities"`
+	PlatformGroupRules       map[string]map[string]Rule  `json:"platform_group_rules"`
+	PlatformQualityGrades    map[string]QualityGrades    `json:"platform_quality_grades,omitempty"`
+	PlatformFallbackLimit    map[string]int              `json:"platform_fallback_limit,omitempty"`
+	PlatformScheduling       map[string]SchedulingPolicy `json:"platform_scheduling,omitempty"`
+	Rule                     Rule                        `json:"rule"`
+	AccountRequest           AccountRequest              `json:"account_request,omitzero"`
+	UpdateCheck              string                      `json:"update_check,omitempty"`
+	FeishuTest               string                      `json:"feishu_test,omitempty"`
+	StatisticsRequest        StatisticsRequest           `json:"statistics_request,omitzero"`
+	PanelReceipt             string                      `json:"panel_receipt,omitempty"`
 }
 
 var groupIDs = []string{"always_on", "excellent", "good", "general", "reserve", "temporary"}
+var updateToken = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 func DefaultGroupPriorities() map[string]int {
 	return map[string]int{"always_on": 5, "excellent": 6, "good": 7, "general": 8, "reserve": 9, "temporary": 99}
@@ -195,9 +237,45 @@ func Defaults() Config {
 		AccountIDs: []int64{}, AccountSettings: []AccountSetting{}, GroupPriorities: DefaultGroupPriorities(),
 		GroupRules:  groupRules,
 		PollSeconds: 60, WindowMinutes: 15, TimeoutSeconds: 15, UpstreamRatesEnabled: true,
-		Rule: rule, FeishuReceiveIDType: "chat_id", FeishuCooldownSeconds: 300,
+		Rule: rule, FeishuReceiveIDType: "chat_id", FeishuCooldownSeconds: 300, FeishuSummaryHour: 9,
 		AccountCollectionSeconds: 20, CycleCollectionSeconds: 90,
 	}
+}
+
+func (c Config) validateCommands(fields map[string]json.RawMessage) error {
+	commands := 0
+	if c.PanelReceipt != "" {
+		if !updateToken.MatchString(c.PanelReceipt) {
+			return errors.New("操作回执无效")
+		}
+		commands++
+	}
+	if c.AccountRequest != (AccountRequest{}) {
+		commands++
+	}
+	if _, present := fields["update_check"]; present || c.UpdateCheck != "" {
+		if !updateToken.MatchString(c.UpdateCheck) {
+			return errors.New("检查更新需要有效的请求标识")
+		}
+		commands++
+	}
+	if _, present := fields["feishu_test"]; present || c.FeishuTest != "" {
+		if !updateToken.MatchString(c.FeishuTest) {
+			return errors.New("飞书测试需要有效的请求标识")
+		}
+		commands++
+	}
+	r := c.StatisticsRequest
+	if _, present := fields["statistics_request"]; present || r != (StatisticsRequest{}) {
+		if !updateToken.MatchString(r.Token) || (r.Days != 1 && r.Days != 7 && r.Days != 30) {
+			return errors.New("用量统计需要有效的请求标识和 1、7 或 30 天的周期")
+		}
+		commands++
+	}
+	if commands > 1 {
+		return errors.New("检查更新、飞书测试、用量统计和账号请求需要独立提交")
+	}
+	return nil
 }
 
 func Decode(raw []byte) (Config, error) {
@@ -221,6 +299,18 @@ func Decode(raw []byte) (Config, error) {
 	c.UpstreamRatesEnabled = true
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &fields)
+	if err := c.validateCommands(fields); err != nil {
+		return c, err
+	}
+	for platform := range c.PlatformScheduling {
+		p := c.Scheduling(platform)
+		if !validPlatform(platform) || (p.Strategy != "group" && p.Strategy != "score") ||
+			p.MinimumAvailable < 1 || p.MinimumAvailable > 10 || p.SwitchRounds < 1 || p.SwitchRounds > 5 ||
+			p.RecoveryWindows < 1 || p.RecoveryWindows > 3 {
+			return c, errors.New("平台调度策略无效，最低可用数应为 1–10，切换确认轮数应为 1–5，恢复窗口数应为 1–3")
+		}
+		c.PlatformScheduling[platform] = p
+	}
 	if _, present := fields["group_rules"]; !present {
 		c.GroupRules = nil // Migrate the previously global rule into each group.
 	}
@@ -316,6 +406,9 @@ func Decode(raw []byte) (Config, error) {
 	fallbackByPlatform := map[string]int{}
 	for i := range c.AccountSettings {
 		setting := &c.AccountSettings[i]
+		if setting.MaintenanceUntil < 0 || setting.MaintenanceUntil > 253402300799 {
+			return c, errors.New("账号维护截止时间无效")
+		}
 		if setting.AccountID <= 0 || !selected[setting.AccountID] || seenSettings[setting.AccountID] {
 			return c, errors.New("账号设置必须对应不重复的监控账号 ID")
 		}
@@ -478,6 +571,10 @@ func Decode(raw []byte) (Config, error) {
 			if r.Prompt == "" || r.Samples != 0 {
 				return c, errors.New("普通账号请求需要填写提示词，不能指定指纹采样次数")
 			}
+		case RequestModeModels:
+			if r.Prompt != "" || r.Model != "" || r.Samples != 0 {
+				return c, errors.New("读取模型列表不能附带模型、提示词或采样次数")
+			}
 		case RequestModeDubias:
 			if r.Prompt != "" || (r.Samples != 1 && r.Samples != 3) {
 				return c, errors.New("Dubias 指纹检测只支持采样 1 次或 3 次，不能指定自定义提示词")
@@ -504,6 +601,9 @@ var (
 )
 
 func (c *Config) normalizeFeishu() error {
+	if c.FeishuSummaryHour < 0 || c.FeishuSummaryHour > 23 {
+		return errors.New("飞书日报时间应为北京时间 0–23 点")
+	}
 	if c.FeishuCooldownSeconds == 0 {
 		c.FeishuCooldownSeconds = 300
 	}

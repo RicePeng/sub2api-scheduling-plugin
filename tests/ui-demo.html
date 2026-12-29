@@ -46,9 +46,10 @@ const account = (id, name, group, quality, extra = {}) => ({
   ...extra,
 });
 const trend = Array.from({ length: 30 }, (_, index) => ({
-  time: iso(-(29 - index) * 60), switch_count: index < 22 ? 0 : index < 27 ? 1 : 2,
+  time: iso(-(29 - index) * 300), switch_count: index < 22 ? 0 : index < 27 ? 1 : 2,
   recovery_failures: index < 25 ? 0 : 1, temporary_failures: 0,
-  abnormal_accounts: index < 20 ? 0 : 1, callable_accounts: index < 20 ? 4 : 3,
+  managed_accounts: 4, abnormal_accounts: index < 20 ? 0 : 1, callable_accounts: index < 20 ? 4 : 3,
+  abnormal_ratio: index < 20 ? 0 : .25, callable_ratio: index < 20 ? 1 : .75,
 }));
 window.mock = {
   requests: [], holdTypes: [], rejectTypes: [], omitTestSnapshot: false,
@@ -62,7 +63,7 @@ window.mock = {
       { account_id: 3004, group: 'always_on', platform: 'openai', rate_mode: 'upstream' }],
     group_rules: {}, group_priorities: {}, platform_group_rules: {}, platform_group_priorities: {},
     rule: {} },
-  snapshot: { version: '0.1.7', hostname: 'demo-executor', mode: 'automatic', storage_ready: true,
+  snapshot: { version: '0.1.8', hostname: 'demo-executor', mode: 'automatic', storage_ready: true,
     sampling_active: true, sampling_since: iso(-1800), polling: false, last_poll: iso(0),
     next_poll: iso(60), overall_state: 'watch', overall_reason: '1 个账号进入质量异常观察',
     metrics: { window_minutes: 15, switch_count: 2, recovery_failures: 1, temporary_failures: 0,
@@ -95,7 +96,16 @@ window.addEventListener('message', (event) => {
   window.mock.requests.push(message);
   if (!message.request_id) return;
   if (message.type === 'config.load') window.respond(message, { config: window.mock.config });
-  if (message.type === 'config.save') { window.mock.config = message.config; window.respond(message, { config: message.config }); }
+  if (message.type === 'config.save') {
+    if (message.config.update_check) {
+      const releases = 'https://github.com/RicePeng/sub2api-scheduling-plugin/releases';
+      window.mock.snapshot.update_check = { token: message.config.update_check, state: 'done', available: false,
+        latest_version: '0.1.8', release_url: releases + '/tag/v0.1.8',
+        download_url: releases + '/download/v0.1.8/sub2api-scheduling-plugin-0.1.8.s2plugin',
+        notes: '演示数据，未连接 GitHub。\n### 本版变化\n- 新增平台调度策略、批量管理和用量统计。\n- 改进桌面和手机界面，支持手动检查更新。' };
+    } else window.mock.config = message.config;
+    window.respond(message, { config: window.mock.config });
+  }
   if (message.type === 'config.test') window.respond(message, { result: { success: true,
     status_json: JSON.stringify(window.mock.snapshot) } });
   if (message.type === 'plugin.status') window.respond(message, { result: { healthy: true,

@@ -40,6 +40,8 @@
   let platformGroupRules = {};
   let platformQualityGrades = {};
   let platformFallbackLimits = {};
+  let platformScheduling = {};
+  const defaultScheduling = { strategy: 'group', minimum_available: 1, switch_rounds: 1, recovery_windows: 1 };
   let platformSelected = false;
 
   const $ = (id) => document.getElementById(id);
@@ -48,7 +50,11 @@
   const sortedGroups = () => groups;
   let draggedAccountId = null;
   const collapsedGroups = new Set();
+  const expandedGroupRules = new Set();
   let editingAccount = null;
+  const selectedAccounts = new Set();
+  let batchSelection = [];
+  let nextMaintenanceEnd = Infinity;
   let removingAccount = null;
   let automationEnabled = false;
   let previewMode = false;
@@ -88,7 +94,11 @@
   const accountEventPageSize = 10;
   const accountEventLimit = 30;
   let savedBridgeConfig = null;
+  let pendingUpdate = null;
+  let pendingFeishuTest = null;
+  let pendingStatistics = null;
   let runtimeAccountRequest = null;
+  let resultBeforeModelLookup = null;
   let requestMode = '';
   let requestValidation = '';
   let submittingRequest = null;
@@ -100,28 +110,43 @@
     preview_mode: false, account_collection_seconds: 20, cycle_collection_seconds: 90,
     feishu_notify_enabled: false, feishu_app_id: '', feishu_app_secret: '', feishu_cooldown_seconds: 300,
     feishu_receive_id_type: 'chat_id', feishu_receive_id: '', feishu_webhook_secret: '', feishu_secret: '',
+    feishu_notify_recovery: false, feishu_notify_switch: false, feishu_notify_unavailable: false,
+    feishu_daily_summary: false, feishu_summary_hour: 9,
     timeout_seconds: 15, upstream_rates_enabled: true, automation_enabled: false, executor_hostname: '',
     account_settings: [], group_priorities: { ...groupPriorityDefaults },
     group_rules: Object.fromEntries(groups.map((group) => [group.id, defaultRule(group.id)])), platform_group_priorities: {},
-    platform_group_rules: {}, platform_quality_grades: {}, platform_fallback_limit: {},
+    platform_group_rules: {}, platform_quality_grades: {}, platform_fallback_limit: {}, platform_scheduling: {},
     rule: { ...defaultRule('general'), quality_grades: defaultQualityGrades } };
   const savedQualityGrades = (platform = activePlatform) => savedConfig?.platform_quality_grades?.[platform] || savedConfig?.rule.quality_grades || defaultQualityGrades;
+  const savedScheduling = (platform = activePlatform) => ({ ...defaultScheduling, ...savedConfig?.platform_scheduling?.[platform] });
   const ruleSettings = {
+    'poll-seconds': 'poll_seconds', 'timeout-seconds': 'timeout_seconds',
     'account-collection-seconds': 'account_collection_seconds', 'cycle-collection-seconds': 'cycle_collection_seconds',
     'feishu-notify-enabled': 'feishu_notify_enabled', 'feishu-app-id': 'feishu_app_id',
     'feishu-app-secret': 'feishu_app_secret', 'feishu-receive-id-type': 'feishu_receive_id_type',
     'feishu-receive-id': 'feishu_receive_id', 'feishu-cooldown-seconds': 'feishu_cooldown_seconds',
+    'feishu-notify-recovery': 'feishu_notify_recovery', 'feishu-notify-switch': 'feishu_notify_switch',
+    'feishu-notify-unavailable': 'feishu_notify_unavailable', 'feishu-daily-summary': 'feishu_daily_summary',
+    'feishu-summary-hour': 'feishu_summary_hour',
   };
+  const feishuFields = Object.entries(ruleSettings).filter(([, key]) => key.startsWith('feishu_'));
   const cachePercent = (ratio) => Number((ratio * 100).toPrecision(15));
   const msToSeconds = (value) => Number.isFinite(Number(value)) ? Number((Number(value) / 1000).toFixed(3)) : 0;
   const secondsToMs = (value) => Math.round(Number(value) * 1000);
   const setText = (id, value) => { const element = $(id); if (element && element.textContent !== String(value)) element.textContent = value; };
   const sectionNav = document.querySelector('.section-nav');
+  const qualityGuide = document.querySelector('.quality-grading-guide');
+  document.addEventListener('click', (event) => {
+    if (qualityGuide.open && !qualityGuide.contains(event.target)) qualityGuide.open = false;
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && qualityGuide.open) {
+      qualityGuide.open = false;
+      qualityGuide.querySelector('summary').focus();
+    }
+  });
   const sectionNavLinks = [...document.querySelectorAll('.section-nav a')];
-  // CSS places the monitor view before the management view. Active-section
-  // detection must use rendered document order rather than source order.
-  const sectionNavSections = sectionNavLinks.map((link) => $(link.hash.slice(1))).filter(Boolean)
-    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+  const sectionNavSections = sectionNavLinks.map((link) => $(link.hash.slice(1)));
   let navTarget = '';
 
   const visibleAccounts = () => accounts.filter((account) => account.platform === activePlatform);
@@ -135,6 +160,7 @@
       instant_eviction_hits: rule.instant_eviction_hits || 3, recovery_seconds: 0 };
   };
   const stateLabels = { paused: '异常停用', deprioritized: '异常停用', temporary: '临时组不调用', temporary_retry: '恢复退避中', recovery_wait: '重试到期 · 等待前序组', sampling: '等待采样',
+    maintenance: '维护停用', score_wait: '评分待机', capacity_fill: '补位调用',
     needs_rate: '待设置倍率', group_wait: '等待前序组', collection_wait: '采集未完成', exclusive_wait: '独占等待', unavailable: '不可调用',
     account_error: '账号异常需人工处理', manual_change: '人工变更', unsupported: '不支持的账号', unknown: '等待采集', recovering: '恢复试运行', pending: '异常确认中',
     ready: '可调用', observing: '仅监控' };
@@ -143,6 +169,7 @@
     if (!automationEnabled) return account.group === 'temporary' ? '临时组 · 待启用管理'
       : account.desiredSchedulable === false ? '已停止调用' : '未启用管理';
     if (account.state === 'account_error') return '账号异常 · 需人工处理';
+    if (account.state === 'maintenance') return stateLabels.maintenance;
     if (account.state === 'manual_change') return `手动操作 · 调度${account.schedulable ? '开启' : '关闭'}`;
     if (account.group === 'temporary' && account.status !== 'exception') return automationEnabled ? '临时组不调用' : '临时组 · 待启用管理';
     if (account.desiredSchedulable === false) return '已停止调用';
@@ -157,34 +184,56 @@
   function renderPlatformOptions() {
     const detected = accounts.map((account) => account.platform).filter((platform) => platform !== 'unknown');
     if (!platformSelected && activePlatform === 'unknown' && !accounts.some((account) => account.platform === 'unknown') && detected.length) activePlatform = detected[0];
-    const platforms = [...new Set([...knownPlatforms, ...Object.keys(platformGroupRules), ...Object.keys(platformGroupPriorities), ...accounts.map((account) => account.platform), activePlatform])];
+    const platforms = [...new Set([...knownPlatforms, ...Object.keys(platformGroupRules), ...Object.keys(platformGroupPriorities), ...Object.keys(platformScheduling), ...accounts.map((account) => account.platform), activePlatform])];
     $('platform-select').replaceChildren(...platforms.map((platform) => new Option(platformNames[platform] || platform, platform)));
     $('platform-select').value = activePlatform;
   }
   function renderRuleEditor() {
     setQualityGradeFields(platformQualityGrades[activePlatform] || savedConfig?.rule.quality_grades || defaultQualityGrades);
     setField('platform-fallback-limit', platformFallbackLimits[activePlatform] ?? 2);
+    setSchedulingFields(monitorEnabled() ? savedScheduling() : platformScheduling[activePlatform]);
     renderQualityGradeLegend();
     setText('rules-platform', `${platformNames[activePlatform] || activePlatform} · 五组独立设置`);
-    $('group-rules-list').replaceChildren(...callGroups.map((group, index) => {
+    $('group-rules-list').replaceChildren(...callGroups.map((group) => {
       const rule = currentRule(group.id);
       const card = document.createElement('section');
       card.className = 'rule-section group-rule-card';
       card.dataset.ruleGroup = group.id;
       card.style.setProperty('--group-color', group.color);
-      card.innerHTML = `<div class="rule-section-head"><div><h3>${String(index + 1).padStart(2, '0')} ${group.name}</h3><p>${group.alwaysOn ? '独立调用 · 不执行质量规则' : '独立优先级、异常确认与恢复'}</p></div><label class="group-priority"><span>组内优先级</span><input data-field="priority" type="number" min="0" max="10000" step="1" aria-label="${group.name}优先级"></label></div>
-        <div class="setting-row setting-row-input"><div><strong>最小输入上下文</strong><span>输入、缓存创建与缓存读取 Token 合计达到此值才采样；40K = 40000 Token。</span></div><div class="unit-input"><input data-field="min-input-tokens" type="number" min="1" max="1000000000" step="1" aria-label="${group.name}最小采样输入上下文"><span>Token</span></div></div>
-        <div class="setting-row setting-row-input"><div><strong>采样窗口最长时长</strong><span>未满 20 次有效调用就超过此时长时，丢弃当前尾窗并重新累计。</span></div><div class="unit-input"><input data-field="window-seconds" type="number" min="60" max="86400" step="1" aria-label="${group.name}采样窗口最长时长（秒）"><span>秒</span></div></div>
-        ${group.alwaysOn ? '' : `
-        <div class="condition-row"><label class="check-line"><input data-field="rate-enabled" type="checkbox" aria-label="${group.name}启用倍率上限条件"><span>有效倍率超过上限</span></label><div class="unit-input"><input data-field="rate-maximum" type="number" min="0.01" max="1000000" step="0.01" aria-label="${group.name}有效倍率上限"><span>×</span></div></div>
-        <div class="setting-row setting-row-input"><div><strong>连续异常窗口</strong><span>账号窗口总体指标至少连续异常 2 次才停用。</span></div><div class="unit-input"><input data-field="trigger-samples" type="number" min="2" max="100" step="1" aria-label="${group.name}连续异常窗口数"><span>个</span></div></div>
-        <p class="rule-footnote">恢复试运行需通过一个达到“一般”或以上的完整账号窗口。</p>`}
-        <div class="setting-row setting-row-input"><div><strong>失败重试基准</strong><span>默认 300 秒；连续失败后间隔每次加倍，最长 24 小时。</span></div><div class="unit-input"><input data-field="retry-seconds" type="number" min="30" max="86400" step="1" aria-label="${group.name}失败重试基准（秒）"><span>秒</span></div></div>
-        ${group.special ? '<div class="condition-row"><label class="check-line"><input data-field="elite-enabled" type="checkbox" aria-label="优先组启用独占策略"><span>倍率低于下限时独占调用</span></label><div class="unit-input"><input data-field="elite-minimum" type="number" min="0.01" max="1000000" step="0.01" aria-label="优先组独占倍率下限"><span>×</span></div></div>' +
-          '<div class="setting-row setting-row-input"><div><strong>独占缓存下限</strong><span>最近 20 次有效调用的平均缓存比例低于此值时退出独占。</span></div><div class="unit-input"><input data-field="elite-cache-minimum" type="number" min="0.1" max="100" step="0.1" aria-label="优先组独占缓存下限"><span>%</span></div></div>' +
-          '<div class="setting-row setting-row-input"><div><strong>独占首字时间上限</strong><span>保留兼容配置；质量窗口本身按请求级分档判断。</span></div><div class="unit-input"><input data-field="elite-ttft-maximum" type="number" min="0.001" max="3600" step="0.001" aria-label="优先组独占首字时间上限（秒）"><span>秒</span></div></div>' +
-          '<p class="rule-footnote">独占仅保留倍率最低的合格账号。达到判断所需样本后，触发任一质量条件即按本组普通规则继续调用。</p>' : ''}
-        ${group.alwaysOn ? '<p class="rule-footnote">常用组和当前普通调用组可同时开启，不因质量指标停用。立即尝试清除宿主限流、过载或临时不可调度标记；持续或反复失败则退避。宿主账号错误需人工处理，不会自动清除。</p>' : ''}`;
+      const fieldInput = (name, title, unit, min, max, label) => `<label class="rule-field">
+        <span class="rule-field-name">${title}</span>
+        <span class="unit-input"><input data-field="${name}" type="number" min="${min}" max="${max}" step="1" aria-label="${group.name}${label}"><span>${unit}</span></span>
+      </label>`;
+      card.innerHTML = `<div class="group-rule-values">
+        <h4 class="group-rule-name">${group.name}</h4>
+        <label class="group-priority rule-field"><span class="rule-field-name">组内优先级</span><input data-field="priority" type="number" min="0" max="10000" step="1" aria-label="${group.name}优先级"></label>
+        ${fieldInput('min-input-tokens', '最小输入上下文', 'Token', 1, 1000000000, '最小采样输入上下文')}
+        ${fieldInput('window-seconds', '窗口最长时长', '秒', 60, 86400, '采样窗口最长时长（秒）')}
+        ${group.alwaysOn ? '<span class="group-rule-exempt">不执行质量停用</span>' : `
+          <div class="rule-field group-rule-rate">
+            <label class="check-line"><input data-field="rate-enabled" type="checkbox" aria-label="${group.name}启用倍率上限条件"><span class="rule-field-name">倍率上限</span></label>
+            <div class="unit-input"><input data-field="rate-maximum" type="number" min="0.01" max="1000000" step="0.01" aria-label="${group.name}有效倍率上限"><span>×</span></div>
+          </div>
+          ${fieldInput('trigger-samples', '连续异常窗口', '个', 2, 100, '连续异常窗口数')}`}
+        ${fieldInput('retry-seconds', '重试基准', '秒', 30, 86400, '失败重试基准（秒）')}
+      </div>
+      ${group.special ? `<div id="exclusive-controls">
+        <div class="condition-row">
+          <label class="check-line"><input data-field="elite-enabled" type="checkbox" aria-label="优先组启用独占策略"><span>低倍率独占</span></label>
+          <div class="unit-input"><input data-field="elite-minimum" type="number" min="0.01" max="1000000" step="0.01" aria-label="优先组独占倍率下限"><span>×</span></div>
+          <p>倍率低于此值才可独占，优先选择倍率最低的合格账号。</p>
+        </div>
+        <div class="setting-row">
+          <strong>独占缓存下限</strong>
+          <div class="unit-input"><input data-field="elite-cache-minimum" type="number" min="0.1" max="100" step="0.1" aria-label="优先组独占缓存下限"><span>%</span></div>
+          <p>最近 20 次有效调用的平均缓存比例低于此值时退出独占。</p>
+        </div>
+        <div class="setting-row">
+          <strong>独占首字时间上限</strong>
+          <div class="unit-input"><input data-field="elite-ttft-maximum" type="number" min="0.001" max="3600" step="0.001" aria-label="优先组独占首字时间上限（秒）"><span>秒</span></div>
+          <p>最近 20 次有效调用的平均首字时间超过此值时退出独占。</p>
+        </div>
+      </div>` : ''}`;
       const ruleDefaults = defaultRule(group.id);
       const fieldDefaults = { priority: group.priority, 'retry-seconds': ruleDefaults.cooldown_seconds, 'min-input-tokens': ruleDefaults.min_input_tokens, 'window-seconds': ruleDefaults.quality_window_seconds,
         'rate-enabled': true, 'rate-maximum': ruleDefaults.max_rate_multiplier,
@@ -251,7 +300,32 @@
       `${qualityGradeLabels[key]}：缓存 ≥${cachePercent(grades[key].min_cache_ratio)}% 且首字 ≤${grades[key].max_first_token_ms / 1000} 秒`);
     setText('quality-grade-legend', `${thresholds.join('；')}；每窗口至少 16/20 请求达标，取最高等级；其余为异常，首字缺失为待评估。`);
   }
+  const schedulingField = (key) => $(`scheduling-${key.replaceAll('_', '-')}`);
+  function setSchedulingFields(settings) {
+    for (const [key, fallback] of Object.entries(defaultScheduling)) {
+      schedulingField(key).value = settings?.[key] ?? fallback;
+    }
+  }
+  function readSchedulingFields() {
+    const settings = { strategy: $('scheduling-strategy').value };
+    for (const key of ['minimum_available', 'switch_rounds', 'recovery_windows']) {
+      const input = schedulingField(key);
+      if (!input.value || !input.checkValidity()) {
+        input.reportValidity();
+        throw new Error(`${input.getAttribute('aria-label')}须为 ${input.min}–${input.max} 的整数。`);
+      }
+      settings[key] = input.valueAsNumber;
+    }
+    return settings;
+  }
   function updateRuleInputs() {
+    const score = $('scheduling-strategy').value === 'score';
+    $('scheduling-score-note').hidden = !score;
+    if ($('exclusive-controls')) $('exclusive-controls').hidden = score;
+    for (const [key, fallback] of Object.entries(defaultScheduling)) {
+      const input = schedulingField(key);
+      input.classList.toggle('rule-customized', input.value !== String(fallback));
+    }
     const instantEnabled = $('instant-eviction-enabled').checked;
     for (const id of ['instant-eviction-samples', 'instant-eviction-hits', 'instant-eviction-cache', 'instant-eviction-ttft']) {
       $(id).disabled = !configLoaded || busy || !runtimeReady || monitorEnabled() || !instantEnabled;
@@ -280,7 +354,9 @@
       throw new Error('托底次数须为 0–2 次。');
     }
     const grades = readQualityGradeFields();
+    const scheduling = readSchedulingFields();
     captureRuleEditor();
+    platformScheduling[activePlatform] = scheduling;
     const inherited = savedConfig?.rule.quality_grades || defaultQualityGrades;
     if (sameData(grades, inherited)) delete platformQualityGrades[activePlatform];
     else platformQualityGrades[activePlatform] = grades;
@@ -307,7 +383,8 @@
       const fields = ['priority', 'retry-seconds', 'min-input-tokens', 'window-seconds'];
       if (group !== 'always_on') fields.push('trigger-samples');
       if (field('rate-enabled')?.checked) fields.push('rate-maximum');
-      if (group === 'excellent' && field('elite-enabled').checked) fields.push('elite-minimum', 'elite-cache-minimum', 'elite-ttft-maximum');
+      const useExclusive = group === 'excellent' && $('scheduling-strategy').value === 'group';
+      if (useExclusive && field('elite-enabled').checked) fields.push('elite-minimum', 'elite-cache-minimum', 'elite-ttft-maximum');
       const invalid = fields.map(field).find((input) => !input.value.trim() || !input.checkValidity());
       if (invalid) { invalid.reportValidity(); throw new Error(`请填写有效的${groupFor(group).name}异常条件。`); }
       priorities[group] = Number(field('priority').value);
@@ -318,7 +395,7 @@
       Object.assign(rules[group], { max_rate_multiplier: field('rate-enabled').checked ? Number(field('rate-maximum').value) : 0, action: 'pause',
         min_requests: qualityWindowSize, trigger_samples: Number(field('trigger-samples').value),
         recovery_samples: 1, recovery_seconds: 0 });
-      if (group === 'excellent') {
+      if (useExclusive) {
         rules[group].exclusive_rate_below = field('elite-enabled').checked ? Number(field('elite-minimum').value) : 0;
         rules[group].exclusive_min_cache_ratio = Number(field('elite-cache-minimum').value) / 100;
         rules[group].exclusive_max_average_first_token_ms = secondsToMs(Number(field('elite-ttft-maximum').value));
@@ -340,8 +417,10 @@
   function updateActiveNav() {
     if (!sectionNav || sectionNavSections.length === 0) return;
     if (navTarget) return;
-    const threshold = sectionNav.getBoundingClientRect().bottom + 1;
-    const best = sectionNavSections.filter((section) => section.getBoundingClientRect().top <= threshold).at(-1) || sectionNavSections[0];
+    const threshold = sectionNav.getBoundingClientRect().bottom + 32;
+    const atEnd = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1;
+    const best = atEnd ? sectionNavSections.at(-1)
+      : sectionNavSections.filter((section) => section.getBoundingClientRect().top <= threshold).at(-1) || sectionNavSections[0];
     setActiveSection(best.id);
   }
 
@@ -350,14 +429,30 @@
     setActiveSection(navTarget);
   }));
   window.addEventListener('hashchange', () => {
-    if (!navTarget) updateActiveNav();
+    navTarget = sectionNavLinks.find((link) => link.hash === location.hash)?.hash.slice(1) || '';
+    if (navTarget) setActiveSection(navTarget);
+    else updateActiveNav();
   });
   window.addEventListener('scroll', () => { if (!navTarget) updateActiveNav(); }, { passive: true });
-  for (const type of ['wheel', 'touchmove']) {
-    window.addEventListener(type, () => { navTarget = ''; }, { passive: true });
+  function releaseNavTarget() {
+    if (!navTarget) return;
+    navTarget = '';
+    window.requestAnimationFrame(updateActiveNav);
+  }
+  for (const type of ['wheel', 'touchmove', 'pointerdown']) {
+    window.addEventListener(type, releaseNavTarget, { passive: true });
   }
   window.addEventListener('keydown', (event) => {
-    if (['PageDown', 'PageUp', 'Home', 'End', 'ArrowDown', 'ArrowUp', ' '].includes(event.key)) navTarget = '';
+    if (['Tab', 'PageDown', 'PageUp', 'Home', 'End', 'ArrowDown', 'ArrowUp', ' '].includes(event.key)) releaseNavTarget();
+  });
+  document.addEventListener('focusin', (event) => {
+    const target = event.target;
+    if (!target.matches('.view :focus-visible') || target.closest('dialog')) return;
+    window.requestAnimationFrame(() => {
+      if (target !== document.activeElement) return;
+      const offset = target.getBoundingClientRect().top - sectionNav.getBoundingClientRect().bottom;
+      if (offset < 8) window.scrollBy({ top: offset - 12, behavior: 'instant' });
+    });
   });
   window.addEventListener('resize', updateActiveNav);
 
@@ -372,6 +467,56 @@
         if (bRate === null) return -1;
         return (aRate - bRate) * direction;
       });
+  }
+
+  const underMaintenance = (account) => account.maintenanceUntil > Date.now() / 1000;
+  const maintenanceText = (until) => until > Date.now() / 1000 ? '维护至 ' + new Date(until * 1000).toLocaleString('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+  }) : '未维护';
+  const accountFilterActive = () => Boolean($('account-search').value.trim() || $('account-filter').value);
+  const accountNeedsAttention = (account) => Boolean(account.syncError || account.availability || account.qualityGrade === 'abnormal' ||
+    ['paused', 'deprioritized', 'account_error', 'temporary_retry', 'unavailable', 'unsupported', 'needs_rate', 'pending'].includes(account.state) ||
+    ['failed', 'timeout', 'skipped', 'unconfirmed'].includes(account.sampleState));
+  function matchesAccountFilter(account) {
+    const query = $('account-search').value.trim().toLowerCase();
+    if (query && ![account.id, account.name, account.baseUrl].some((value) => value?.toLowerCase().includes(query))) return false;
+    switch ($('account-filter').value) {
+      case 'attention': return accountNeedsAttention(account);
+      case 'maintenance': return underMaintenance(account);
+      case 'fallback': return account.fallback;
+      case 'manual': return account.state === 'manual_change';
+      default: return true;
+    }
+  }
+  function updateBatchControls() {
+    const disabled = !configLoaded || busy || !runtimeReady;
+    const matches = visibleAccounts().filter(matchesAccountFilter);
+    const ids = new Set(matches.map((account) => account.id));
+    for (const id of selectedAccounts) if (!ids.has(id)) selectedAccounts.delete(id);
+    const selected = selectedAccounts.size;
+    $('account-select-all').checked = selected > 0 && selected === ids.size;
+    $('account-select-all').indeterminate = selected > 0 && selected < ids.size;
+    $('account-select-all').disabled = disabled || !ids.size;
+    $('batch-edit').disabled = disabled || !selected;
+    $('batch-add').disabled = disabled;
+    $('batch-preview').disabled = disabled;
+    $('clear-account-filter').hidden = !accountFilterActive();
+    $('account-no-matches').hidden = !accountFilterActive() || ids.size > 0;
+    setText('account-matches', '共 ' + ids.size + ' 个 · 已选 ' + selected + ' 个');
+    for (const checkbox of document.querySelectorAll('.account-select')) {
+      checkbox.disabled = disabled;
+      checkbox.checked = selectedAccounts.has(checkbox.value);
+    }
+  }
+  function refreshAccountFilter() {
+    selectedAccounts.clear();
+    $('groups-list').replaceChildren(...sortedGroups().map(renderGroup));
+    updateBatchControls();
+  }
+  function clearAccountFilter() {
+    $('account-search').value = '';
+    $('account-filter').value = '';
+    selectedAccounts.clear();
   }
 
   function adoptedRate(account) {
@@ -392,11 +537,22 @@
     const identity = document.createElement('div');
     identity.className = 'account-identity';
     if (draggable) {
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.className = 'account-select';
+      check.value = account.id;
+      check.setAttribute('aria-label', '选择账号 ' + account.id);
+      check.checked = selectedAccounts.has(account.id);
+      check.addEventListener('change', () => {
+        if (check.checked) selectedAccounts.add(account.id);
+        else selectedAccounts.delete(account.id);
+        updateBatchControls();
+      });
       const grip = document.createElement('span');
       grip.className = 'account-drag-grip';
       grip.title = '拖动账号到其他分组';
-      grip.textContent = '↕';
-      identity.append(grip);
+      grip.setAttribute('aria-hidden', 'true');
+      identity.append(check, grip);
     }
     const avatar = document.createElement('span');
     avatar.className = 'avatar-mark';
@@ -404,10 +560,24 @@
     const labels = document.createElement('span');
     const name = document.createElement('strong');
     name.textContent = account.name;
+    name.title = account.name;
     const id = document.createElement('small');
     const fallback = fallbackStatusText(account);
     id.textContent = `ID ${account.id} · ${platformNames[account.platform] || account.platform} · ${account.type && account.type !== 'apikey' ? '不支持的账号' : 'API Key'}${fallback ? ` · ${fallback}` : ''}`;
     labels.append(name, id);
+    if (accountNeedsAttention(account)) {
+      const alert = document.createElement('span');
+      alert.className = 'account-health-flag';
+      alert.textContent = '需关注';
+      alert.title = account.syncError || account.availability || account.reason || accountState(account);
+      id.append(' · ', alert);
+    }
+    if (underMaintenance(account)) {
+      const until = document.createElement('small');
+      until.className = 'maintenance-label';
+      until.textContent = maintenanceText(account.maintenanceUntil);
+      labels.append(until);
+    }
     if (account.baseUrl) {
       const address = document.createElement('a');
       address.className = 'account-base-url';
@@ -441,6 +611,7 @@
 
   function renderMonitorGroups() {
     const collecting = monitorEnabled() && samplingActive;
+    document.querySelector('.monitor-refresh').classList.toggle('is-active', collecting);
     setText('monitor-poll-label', collecting ? `每 ${savedConfig.poll_seconds} 秒采集` : monitorEnabled() ? '等待采样启动' : '采样未启用');
     const monitoredGroups = groups
       .map((group, index) => ({ group, rank: index, members: groupAccounts(group.id) }))
@@ -468,7 +639,9 @@
       const title = document.createElement('h3');
       title.textContent = group.name;
       const count = document.createElement('span');
-      count.textContent = group.callable === false ? `${members.length} 个账号 · 不参与自动调用` : `${normal.filter(isCallable).length} / ${members.length} 可调用`;
+      const callable = normal.filter(isCallable).length;
+      count.className = `monitor-group-count${group.callable !== false && callable ? ' available' : ''}`;
+      count.textContent = group.callable === false ? `${members.length} 个账号 · 不参与自动调用` : `${callable} / ${members.length} 可调用`;
       header.append(title, count);
       card.append(header);
       if (normal.length) {
@@ -508,6 +681,12 @@
     grade.setAttribute('aria-label', `账号质量：${quality.label}，${quality.reason}`);
     meta.append(' · ', grade);
     identity.append(name, meta);
+    if (underMaintenance(account)) {
+      const until = document.createElement('span');
+      until.className = 'maintenance-label';
+      until.textContent = maintenanceText(account.maintenanceUntil);
+      identity.append(until);
+    }
     if (account.baseUrl) {
       const address = document.createElement('a');
       address.className = 'account-base-url';
@@ -544,7 +723,8 @@
     statusLabel.className = 'monitor-status-label';
     statusLabel.textContent = runtimeState.label;
     status.append(statusLabel);
-    status.title = `${runtimeState.label} · 点击查看运行详情`;
+    status.title = [runtimeState.label, Number.isFinite(account.schedulingScore) ? `综合评分 ${Number(account.schedulingScore.toFixed(2))}` : '',
+      account.reason, '点击查看运行详情'].filter(Boolean).join(' · ');
     status.setAttribute('aria-label', `${account.name}：${runtimeState.label}，查看运行详情`);
     if (automationEnabled && samplingActive && !resetSessionPending &&
       ['paused', 'deprioritized', 'temporary_retry', 'recovery_wait'].includes(account.state) && Number.isFinite(account.diagnostics?.nextRetryAt)) {
@@ -668,6 +848,13 @@
     const progress = document.createElement('span');
     const stateLabel = sampleStateLabel(account.sampleState);
     progress.textContent = stateLabel || (unknown ? '进度未知' : window ? `有效 ${count(window.requests)}/${qualityWindowSize}` : '等待采样');
+    if (!stateLabel && !unknown && Number.isFinite(window?.requests) && window.requests >= 0) {
+      const bar = document.createElement('progress');
+      bar.setAttribute('aria-hidden', 'true');
+      bar.max = qualityWindowSize;
+      bar.value = window.requests;
+      progress.append(bar);
+    }
     cell.append(progress);
     if (window && !unknown && !['failed', 'unconfirmed', 'timeout', 'skipped'].includes(account.sampleState)) cell.append(makeSamplingExclusions(window));
     return cell;
@@ -723,9 +910,19 @@
     row.className = 'monitor-history-row';
     row.dataset.historyAccountId = account.id;
     row.dataset.period = String(position);
-    row.append(document.createElement('td'), document.createElement('td'), document.createElement('td'),
-      makeMonitorPeriodCell(position, window), makeMonitorPeriodCacheCell(account, collecting, window),
-      makeMonitorWindowTTFTCell(account, collecting, window), document.createElement('td'));
+    const period = makeMonitorPeriodCell(position, window);
+    period.colSpan = 3;
+    const actions = document.createElement('td');
+    actions.className = 'monitor-period-actions';
+    if (position === 1) {
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'monitor-history-toggle';
+      toggle.setAttribute('aria-expanded', 'false');
+      actions.append(toggle);
+    }
+    row.append(period, makeMonitorWindowSampleCell(account, collecting, window),
+      makeMonitorPeriodCacheCell(collecting, window), makeMonitorWindowTTFTCell(account, collecting, window), actions);
     return row;
   }
 
@@ -750,18 +947,10 @@
       counts.textContent = detail;
       periodCell.append(counts);
     }
-    if (position === 1) {
-      const toggle = document.createElement('button');
-      toggle.type = 'button';
-      toggle.className = 'monitor-history-toggle';
-      toggle.textContent = '展开周期 2、3';
-      toggle.setAttribute('aria-expanded', 'false');
-      periodCell.append(toggle);
-    }
     return periodCell;
   }
 
-  function makeMonitorPeriodCacheCell(account, collecting, window, position) {
+  function makeMonitorPeriodCacheCell(collecting, window) {
     const cacheCell = document.createElement('td');
     cacheCell.className = 'monitor-window-cache';
     const cache = document.createElement('div');
@@ -779,12 +968,11 @@
       cache.append(meter);
     } else cache.classList.add('unknown');
     cacheCell.append(cache);
-    if (collecting) cacheCell.append(makeMonitorWindowSampleCell(account, collecting, window));
     return cacheCell;
   }
 
   function makeMonitorWindowSampleCell(account, collecting, window) {
-    const sampleCell = document.createElement('div');
+    const sampleCell = document.createElement('td');
     sampleCell.className = 'monitor-sample monitor-window-sample';
     const sampleCount = Number(window?.requests) || 0;
     const valid = document.createElement('span');
@@ -830,6 +1018,7 @@
 
   function makeEventAction(action, fallback) {
     const labels = { pause: '暂停调度', paused: '异常停用', priority: '同步优先级', ready: '开放调用', temporary: '临时组暂停',
+      maintenance: stateLabels.maintenance, score_wait: stateLabels.score_wait, capacity_fill: stateLabels.capacity_fill,
       group_wait: '等待前序组', collection_wait: '采集未完成', exclusive_wait: '独占等待', unavailable: '宿主不可用', needs_rate: '等待倍率', pending: '异常确认中',
       deprioritize: '降低优先级', restored: '恢复调用', manual_change: '检测人工变更', skipped: '跳过动作',
       temporary_retry: '临时异常重试', account_error: '账号异常', account_repaired: '人工修复', recovery_wait: '等待恢复',
@@ -853,6 +1042,7 @@
     const next = $('event-next');
     if (!body || !empty || !pagination || !pageLabel || !previous || !next) return;
     const filtered = filteredEvents();
+    setText('event-count', filtered.length === eventLog.length ? `共 ${filtered.length} 条` : `匹配 ${filtered.length} / ${eventLog.length} 条`);
     const totalPages = Math.max(1, Math.ceil(filtered.length / eventPageSize));
     eventPage = Math.min(Math.max(1, eventPage), totalPages);
     const pageItems = filtered.slice((eventPage - 1) * eventPageSize, eventPage * eventPageSize).map((event) => {
@@ -872,7 +1062,11 @@
         account.className = 'event-account';
         account.textContent = event.account;
         const action = document.createElement('td');
-        action.append(makeEventAction(event.action, event.safeAction));
+        action.className = 'event-operation';
+        const badge = makeEventAction(event.action, event.safeAction);
+        if (['pause', 'paused', 'unavailable'].includes(event.action)) badge.classList.add('warning');
+        if (['recovery_trial', 'recovering'].includes(event.action)) badge.classList.add('trial');
+        action.append(badge);
         const message = document.createElement('td');
         message.className = 'event-message';
         message.textContent = event.message;
@@ -963,7 +1157,8 @@
     const button = document.createElement('button');
     button.className = 'row-edit';
     button.type = 'button';
-    button.textContent = '信息修改';
+    button.textContent = '编辑';
+    button.setAttribute('aria-label', '编辑账号 ' + account.id);
     button.disabled = !configLoaded || busy || !runtimeReady;
     button.addEventListener('click', () => openAccountDialog(account));
     return button;
@@ -973,13 +1168,15 @@
     const button = document.createElement('button');
     button.className = 'row-remove';
     button.type = 'button';
-    button.textContent = '删除';
+    button.textContent = '移除';
+    button.setAttribute('aria-label', '移除监控账号 ' + account.id);
     button.title = '从插件监控列表删除，不删除 Sub2API 源账号';
     button.disabled = !configLoaded || busy || !runtimeReady || automationEnabled;
     button.addEventListener('click', () => {
       if (automationEnabled) return;
       removingAccount = account;
-      $('delete-account-title').textContent = `删除账号 ${account.id}`;
+      $('delete-account-title').textContent = `移除监控账号 ${account.id}`;
+      setText('delete-account-name', account.name);
       $('delete-account-dialog').showModal();
     });
     return button;
@@ -1007,7 +1204,7 @@
       const previous = copy(accounts);
       account.desiredSchedulable = !enabled;
       renderGroups();
-      if (!await saveConfig(false)) {
+      if (!await saveConfig()) {
         accounts = previous;
         renderGroups();
       }
@@ -1036,6 +1233,24 @@
     resetRequestFields();
     renderRuntimeDetails(account);
     $('runtime-detail-dialog').showModal();
+    $('runtime-detail-dialog').scrollTop = 0;
+    markDetailSection();
+  }
+
+  function markDetailSection() {
+    const dialog = $('runtime-detail-dialog');
+    if (!dialog.open) return;
+    const nav = dialog.querySelector('.detail-jumps');
+    const boundary = nav.getBoundingClientRect().bottom + 20;
+    const atEnd = dialog.scrollTop > 0 && dialog.scrollTop + dialog.clientHeight >= dialog.scrollHeight - 1;
+    let active = nav.firstElementChild;
+    for (const button of nav.children) {
+      if (!button.hidden && (atEnd || $(button.dataset.detailTarget).getBoundingClientRect().top <= boundary)) active = button;
+    }
+    const previous = nav.querySelector('[aria-current]');
+    if (previous === active) return;
+    previous?.removeAttribute('aria-current');
+    active.setAttribute('aria-current', 'location');
   }
 
   const unknownErrorCount = '宿主暂不提供，不能统计502';
@@ -1068,7 +1283,7 @@
   function renderRuntimeDetails(account) {
     const state = runtimeGroupState(account);
     const status = $('runtime-detail-status');
-    $('runtime-detail-title').textContent = `${account.name} · 运行详情`;
+    $('runtime-detail-title').title = `${account.name} · 运行详情`;
     $('runtime-detail-name').textContent = account.name;
     $('runtime-detail-meta').textContent = `ID ${account.id} · ${platformNames[account.platform] || account.platform} · API Key`;
     const baseURL = $('runtime-detail-base-url');
@@ -1102,6 +1317,11 @@
     $('runtime-detail-priority').textContent = `当前 ${!resetSessionPending && account.resolved && Number.isFinite(account.priority) ? account.priority : '待同步'} · 配置 ${configuredPriority}`;
     const collecting = monitorEnabled() && samplingActive;
     const rule = currentRule(account.group, account.platform);
+    const scheduling = savedScheduling(account.platform);
+    const score = $('runtime-detail-score');
+    const scored = Number.isFinite(account.schedulingScore);
+    score.parentElement.hidden = !collecting || !(scored || group.special && scheduling.strategy === 'score' && account.state !== 'maintenance');
+    score.textContent = scored ? `${Number(account.schedulingScore.toFixed(2))} / 100` : '暂无评分';
     const grade = accountQualityGrade(account, collecting);
     const quality = $('runtime-detail-quality-grade');
     quality.textContent = grade.label;
@@ -1123,7 +1343,7 @@
       ? `${Math.round(decisionAverage)} ms · 当前窗口均值 · ${ttftSampleProgress}${ttftLimit}` : `样本不足 · ${ttftSampleProgress}${ttftLimit}`;
     setText('runtime-detail-filter', collecting ? `≥${tokenMinimum(account.minimumInputTokens ?? rule.min_input_tokens)} Token` : '未采集');
     const reason = collecting ? account.reason || account.availability : '';
-    $('runtime-detail-reason').textContent = reason || '当前状态没有异常说明。';
+    $('runtime-detail-reason').textContent = reason || '暂无调度说明。';
     const syncError = monitorEnabled() && !resetSessionPending ? account.syncError || '' : '';
     setText('runtime-detail-error', syncError);
     $('runtime-sync-error').hidden = !syncError;
@@ -1149,13 +1369,17 @@
       : '未启用';
     const instant = runtime ? `实时 ${instantConfig}${runtime.instantTrigger ? ` · 已触发：${runtime.instantTrigger}` : ''}` : '';
     setText('runtime-detail-quality-windows', !runtime ? '—' : checkQuality
-      ? `异常 ${count(runtime.badWindows)} / ${confirmWindows(rule.trigger_samples)} · 恢复需 1 个完整非异常窗口 · ${instant}`
+      ? `异常 ${count(runtime.badWindows)} / ${confirmWindows(rule.trigger_samples)} · 恢复需 ${scheduling.recovery_windows} 个完整非异常窗口${runtime.trial ? ` · 已连续合格 ${count(runtime.goodWindows)} / ${scheduling.recovery_windows}` : ''} · ${instant}`
       : group.alwaysOn ? '常用组不执行质量规则' : '临时组不参与调用');
     renderQualityWindows(account, collecting && group.callable !== false, rule, checkQuality);
     renderInstantEviction(runtime?.sampling, runtime?.instantTrigger);
     $('runtime-detail-error-requests').title = runtime?.usageErrors ? '仅统计宿主已返回的用量记录，不含未记入用量的请求；502 包含在 5xx 内。' : '';
     updateDetailRetry(account);
     renderRetryTimeline(runtime);
+    for (const button of document.querySelectorAll('#runtime-detail-dialog [data-detail-target]')) {
+      button.hidden = $(button.dataset.detailTarget).hidden;
+    }
+    markDetailSection();
   }
 
   function resetRequestFields() {
@@ -1197,6 +1421,34 @@
     $('account-request-dialog').showModal();
     resetRequestFields();
     renderAccountRequest();
+    if (!$('request-account-select').disabled) $('request-account-select').focus();
+  }
+
+  function renderFingerprintReport(prefix, label, report) {
+    const full = report.samples === 3;
+    const confidence = full && Number.isFinite(report.confidence) ? report.confidence : null;
+    setText(prefix + 'summary', label + (full ? '完整检测' : '快速检测'));
+    $(prefix + 'confidence').classList.toggle('unreported', confidence === null);
+    if (confidence !== null) {
+      const percent = confidence > 0.999 ? '>99.9%' : `${(confidence * 100).toFixed(1)}%`;
+      setText(prefix + 'confidence', `首位库内置信度 ${percent}`);
+    } else {
+      setText(prefix + 'confidence', full ? '本轮无校准置信度' : '单次检测不提供置信度');
+    }
+    const time = report.checked_at ? ` · 检测于 ${runtimeTime(Date.parse(report.checked_at))}` : '';
+    const bank = safeText(report.bank_version);
+    const version = /^\d{4}-\d\d-\d\dT/.test(bank) ? bank.slice(0, 10) : bank;
+    $(prefix + 'source').title = `指纹库 ${bank}${time}`;
+    setText(prefix + 'source', `请求模型 ${safeText(report.model)} · ${count(report.samples)} 份有效样本\n指纹库 ${version}${time}`);
+    $(prefix + 'matches').replaceChildren(...report.matches.map((match) => {
+      const row = document.createElement('li');
+      const name = document.createElement('span');
+      const score = document.createElement('span');
+      name.textContent = safeText(match.model);
+      score.textContent = Number.isFinite(match.score) ? match.score.toFixed(3) : '—';
+      row.append(name, score);
+      return row;
+    }));
   }
 
   function renderFingerprint(result) {
@@ -1206,84 +1458,163 @@
       panel.hidden = true;
       delete panel.dataset.token;
       $('dubias-matches').replaceChildren();
+      $('dubias-previous-matches').replaceChildren();
       return;
     }
     if (!panel.hidden && panel.dataset.token === result.token) return;
     panel.dataset.token = result.token;
-    const full = result.samples === 3 && result.completed === 3;
-    const confidence = full && Number.isFinite(report.confidence) ? report.confidence : null;
-    setText('dubias-summary', full ? '上次完整检测 · 候选排名' : '上次快速检测 · 初步排名');
-    if (confidence !== null) {
-      const percent = confidence > 0.999 ? '>99.9%' : `${(confidence * 100).toFixed(1)}%`;
-      setText('dubias-confidence', `首位库内置信度 ${percent}`);
-    } else {
-      setText('dubias-confidence', full ? '本轮无校准置信度' : '单次检测不提供置信度');
-    }
-    const date = safeText(report.bank_version, '').split('T')[0];
-    setText('dubias-source', `请求模型 ${safeText(result.model)} · ${result.completed} 份有效样本 · 指纹库 ${date}`);
-    $('dubias-matches').replaceChildren(...report.matches.map((match) => {
-      const row = document.createElement('li');
-      const name = document.createElement('span');
-      const score = document.createElement('span');
-      name.textContent = safeText(match.model);
-      score.textContent = Number.isFinite(match.score) ? match.score.toFixed(3) : '—';
-      row.append(name, score);
-      return row;
-    }));
+    const latest = { model: result.model, samples: result.completed, ...report };
+    const previous = result.previous_fingerprint;
+    renderFingerprintReport('dubias-', '最近一次 · ', latest);
+    $('dubias-previous').hidden = !previous?.matches?.length;
+    if (previous?.matches?.length) renderFingerprintReport('dubias-previous-', '前一次 · ', previous);
+    $('dubias-differences').hidden = !previous?.matches?.length || (latest.model === previous.model &&
+      latest.samples === previous.samples && latest.bank_version === previous.bank_version);
     panel.hidden = false;
+  }
+
+  function syncRequestModel() {
+    const list = $('request-model-list');
+    list.value = $('runtime-account-request-model').value.trim();
+    if (list.selectedIndex < 0) list.selectedIndex = 0;
+  }
+
+  function renderRequestModels(lookup, accountID, running) {
+    const list = $('request-model-list');
+    if (list.options.length && (list.dataset.account !== accountID || (lookup && lookup.token !== list.dataset.token))) {
+      list.replaceChildren();
+      delete list.dataset.token;
+      delete list.dataset.account;
+    }
+    if (lookup?.state === 'done' && lookup.models?.length && lookup.token !== list.dataset.token) {
+      const choices = lookup.models.map(({ id, name }) => {
+        const label = safeText(name, '');
+        return new Option(label && label !== id ? `${label} · ${id}` : id, id);
+      });
+      list.replaceChildren(new Option(`从 ${choices.length} 个可用模型中选择`, ''), ...choices);
+      list.dataset.account = accountID;
+      list.dataset.token = lookup.token;
+      syncRequestModel();
+    }
+    list.hidden = !list.options.length;
+    list.disabled = running;
+    if (!lookup && !list.hidden) return; // A partial-list notice belongs to the choices, even after a prompt is sent.
+    const note = lookup?.state === 'done' && !lookup.models?.length ? '宿主未返回可用模型，可手动填写。' : safeText(lookup?.notice, '');
+    $('request-model-status').hidden = !note;
+    setText('request-model-status', note);
+  }
+
+  function renderRequestMetrics(result) {
+    const parts = [];
+    if (Number.isFinite(result?.duration_ms) && result.duration_ms >= 0) parts.push(`耗时 ${result.duration_ms} ms`);
+    for (const [key, label] of [['input_tokens', '输入'], ['output_tokens', '输出'], ['total_tokens', '合计']]) {
+      const value = result?.usage?.[key];
+      if (Number.isInteger(value) && value >= 0) parts.push(`${label} ${value} tokens`);
+    }
+    $('request-metrics').hidden = !parts.length;
+    setText('request-metrics', parts.join(' · '));
+    const notice = safeText(result?.notice, '');
+    $('request-notice').hidden = !notice;
+    setText('request-notice', notice);
+  }
+
+  function switchRequestView(raw) {
+    const format = $('request-output').dataset.format;
+    $('request-view-preview').setAttribute('aria-pressed', String(!raw));
+    $('request-view-raw').setAttribute('aria-pressed', String(raw));
+    $('runtime-account-request-preview').hidden = raw || format !== 'html';
+    $('request-output-json').hidden = raw || format !== 'json';
+    $('request-output-text').hidden = !raw && format !== 'text';
+  }
+
+  function renderRequestOutput(result) {
+    const panel = $('request-output');
+    const preview = $('runtime-account-request-preview');
+    const content = result?.state === 'done' && (result.html || result.text);
+    if (!content && panel.hidden) return;
+    if (content && !panel.hidden && panel.dataset.token === result.token) return;
+    if (preview.hasAttribute('srcdoc')) preview.removeAttribute('srcdoc');
+    setText('request-output-text', '');
+    setText('request-output-json', '');
+    panel.hidden = !content;
+    if (!content) {
+      delete panel.dataset.token;
+      return;
+    }
+    panel.dataset.token = result.token;
+    const source = safeText(content, '', Number.MAX_SAFE_INTEGER);
+    setText('request-output-text', source);
+    let format = 'text';
+    if (result.html) {
+      format = 'html';
+      preview.srcdoc = source;
+    } else if (result.format === 'json') {
+      try {
+        setText('request-output-json', JSON.stringify(JSON.parse(source), null, 2));
+        format = 'json';
+      } catch (_) { /* Truncated JSON is still readable as plain text. */ }
+    }
+    panel.dataset.format = format;
+    setText('request-format', { text: '文本回复', json: 'JSON 回复', html: 'HTML 回复' }[format]);
+    setText('request-view-preview', format === 'json' ? '格式化' : '预览');
+    $('request-view-switch').hidden = format === 'text';
+    switchRequestView(false);
   }
 
   function renderAccountRequest() {
     const current = submittingRequest || runtimeAccountRequest;
     const accountID = requestAccountID();
     const dubias = requestMode === 'dubias';
-    const result = current && String(current.account_id) === accountID && (current.mode || '') === requestMode ? current : null;
+    const listing = current?.mode === 'models';
+    const lookup = listing && String(current.account_id) === accountID ? current : null;
+    const response = listing ? resultBeforeModelLookup : current;
+    const result = response && String(response.account_id) === accountID && (response.mode || '') === requestMode ? response : null;
     const running = ['submitting', 'running'].includes(current?.state);
     const labels = { submitting: '提交中…', running: '请求中…', done: '已完成', failed: dubias ? '检测失败' : '请求失败' };
     if (dubias && result?.state === 'running') labels.running = `检测中 · 已完成 ${result.completed || 0}/${result.samples}`;
-    setText('runtime-account-request-state', result ? labels[result.state] : running ? '已有请求执行中' : '未发送');
+    setText('runtime-account-request-state', result ? labels[result.state] : running && !lookup ? '已有请求执行中' : '未发送');
+    $('runtime-account-request-state').dataset.state = result?.state || (running && !lookup ? 'running' : 'idle');
     $('request-mode-custom').setAttribute('aria-pressed', String(!dubias));
     $('request-mode-dubias').setAttribute('aria-pressed', String(dubias));
     $('custom-request-options').hidden = dubias;
     $('dubias-options').hidden = !dubias;
     $('dubias-samples').disabled = running;
+    $('request-account-select').disabled = running || $('request-account-select').options.length < 2;
     $('runtime-account-request-model').disabled = running;
     $('runtime-account-request-model').placeholder = dubias ? '留空使用该账号首个可用文本模型' : '留空使用该账号首个可用模型';
     const button = $('runtime-account-request-send');
     const account = accounts.find((item) => item.id === accountID);
-    const unavailable = !runtimeReady ? '请先启动插件并等待运行状态就绪。'
+    const connectionError = !runtimeReady ? '请先启动插件并等待运行状态就绪。'
       : !savedBridgeConfig?.admin_url ? '请先在「管理连接与运行状态」中保存管理连接。'
       : accountID && account?.type !== 'apikey' ? '请等待宿主确认该账号为 API Key 账号。'
-      : dubias && accountID && account?.platform !== 'openai' ? 'Dubias 指纹仅支持 OpenAI Chat Completions 文本账号。'
-      : !accountID && $('request-account-select').disabled ? '请在「账号管理」添加 API Key 账号，等宿主识别后再试。' : '';
+      : !accountID && $('request-account-select').options.length < 2 ? '请在「账号管理」添加 API Key 账号，等宿主识别后再试。' : '';
+    const unavailable = connectionError || (dubias && accountID && account?.platform !== 'openai'
+      ? 'Dubias 指纹仅支持 OpenAI Chat Completions 文本账号。' : '');
+    const load = $('request-load-models');
+    load.disabled = busy || running || !accountID || Boolean(connectionError);
+    load.title = connectionError || (!accountID ? '请先选择账号' : '只读取可用模型，不发送提示词');
+    setText('request-load-models', lookup && running ? '获取中…' : '获取模型');
+    renderRequestModels(lookup, accountID, running);
     button.disabled = busy || running || !accountID || Boolean(unavailable);
     const times = $('dubias-samples').value === '3' ? '最多 3 次' : '1 次';
-    setText('runtime-account-request-send', running ? '请求中…' : dubias ? `开始检测 · ${times}` : '发送请求');
+    setText('runtime-account-request-send', running && !listing ? '请求中…' : dubias ? `开始检测 · ${times}` : '发送请求');
     button.title = unavailable || (!accountID ? '请先选择账号' : '');
-    const error = requestValidation || safeText(result?.error, '') || unavailable;
+    const lookupError = lookup?.state === 'failed' ? `获取模型失败：${safeText(lookup.error, '请稍后重试或手动填写。')}` : '';
+    const error = requestValidation || lookupError || safeText(result?.error, '') || unavailable;
     $('runtime-account-request-error').hidden = !error;
     setText('runtime-account-request-error', error);
+    renderRequestMetrics(result);
     renderFingerprint(dubias ? result : null);
-    const preview = $('runtime-account-request-preview');
-    if (!dubias && result?.state === 'done' && result.html) {
-      if (preview.dataset.token !== result.token) {
-        preview.srcdoc = result.html;
-        preview.dataset.token = result.token;
-      }
-      preview.hidden = false;
-    } else if (preview.hasAttribute('srcdoc')) {
-      preview.hidden = true;
-      preview.removeAttribute('srcdoc');
-      delete preview.dataset.token;
-    }
+    renderRequestOutput(dubias ? null : result);
   }
 
-  async function sendAccountRequest() {
+  async function sendAccountRequest(loadModels = false) {
     const accountID = requestAccountID();
-    if (!accountID || $('runtime-account-request-send').disabled || busy) return;
+    const button = $(loadModels ? 'request-load-models' : 'runtime-account-request-send');
+    if (!accountID || button.disabled || busy) return;
     const dubias = requestMode === 'dubias';
-    const prompt = dubias ? '' : $('runtime-account-request-prompt').value.trim();
-    if (!dubias && !prompt) {
+    const prompt = loadModels || dubias ? '' : $('runtime-account-request-prompt').value.trim();
+    if (!loadModels && !dubias && !prompt) {
       requestValidation = '请填写自定义提示词。';
       renderAccountRequest();
       $('runtime-account-request-prompt').focus();
@@ -1292,10 +1623,20 @@
     requestValidation = '';
     const draft = {
       account_id: Number(accountID),
-      model: $('runtime-account-request-model').value.trim(),
       token: crypto.getRandomValues(new Uint32Array(4)).join('-'),
-      ...(dubias ? { mode: 'dubias', samples: Number($('dubias-samples').value) } : { prompt }),
     };
+    if (loadModels) {
+      draft.mode = 'models';
+      // A model lookup shares the command slot, but is independent of the displayed reply and unsent fields.
+      if (runtimeAccountRequest?.mode !== 'models') {
+        resultBeforeModelLookup = runtimeAccountRequest?.state === 'done' ? runtimeAccountRequest : null;
+      }
+    } else {
+      resultBeforeModelLookup = null;
+      draft.model = $('runtime-account-request-model').value.trim();
+      if (dubias) Object.assign(draft, { mode: 'dubias', samples: Number($('dubias-samples').value) });
+      else draft.prompt = prompt;
+    }
     submittingRequest = { account_id: draft.account_id, token: draft.token, model: draft.model,
       mode: draft.mode, samples: draft.samples, state: 'submitting' };
     const previousToken = runtimeAccountRequest?.previousToken ?? runtimeAccountRequest?.token;
@@ -1379,7 +1720,7 @@
       const entry = makeRuntimeWindow(window, index);
       if (checkQuality) {
         const progress = document.createElement('p');
-        progress.textContent = `连续异常 ${count(window.bad_windows)}/${confirmWindows(rule.trigger_samples)} · 恢复需 1 个完整非异常窗口`;
+        progress.textContent = `连续异常 ${count(window.bad_windows)}/${confirmWindows(rule.trigger_samples)} · 恢复需 ${savedScheduling(account.platform).recovery_windows} 个完整非异常窗口`;
         const evaluated = document.createElement('p');
         evaluated.textContent = `最近评估 ${runtimeTime(Date.parse(window.last_evaluated_at))}`;
         entry.append(progress, evaluated);
@@ -1558,7 +1899,7 @@
     if (account.group === 'temporary') return `当前调度：${account.schedulable ? '开启' : '关闭'} · 临时组不参与自动调用`;
     if (account.state === 'recovery_wait') return '重试已到期，正在等待前序普通组；暂不开始试运行。';
     if (account.diagnostics?.trial) {
-      return `按原组配置优先级 ${groupPriority(account.group, account.platform)} 试运行；较低兜底组保持开启，确认恢复后才退出兜底。`;
+      return `按原组配置优先级 ${groupPriority(account.group, account.platform)} 试运行，已连续合格 ${count(account.diagnostics.goodWindows)} / ${savedScheduling(account.platform).recovery_windows} 个窗口。较低兜底组保持开启，确认恢复后才退出兜底。`;
     }
     if (account.state === 'temporary_retry') return '临时异常退避中；到期后自动重试。';
     if (account.state === 'paused') return '质量异常退避中；到期且前序组不可用时按原组优先级试运行。';
@@ -1571,27 +1912,22 @@
     const summary = document.createElement('h4');
     const icon = document.createElement('span');
     icon.className = 'exception-alert-icon';
-    icon.textContent = '!';
+    icon.textContent = exceptions.length ? '!' : '✓';
     icon.setAttribute('aria-hidden', 'true');
     const heading = document.createElement('span');
     heading.className = 'exception-heading';
     const title = document.createElement('strong');
     title.textContent = '不可调用区';
     const note = document.createElement('small');
-    note.textContent = exceptions.length ? `${exceptions.length} 个账号需要关注` : '当前没有需要关注的账号';
-    heading.append(title, note);
+    note.textContent = '当前没有需要关注的账号';
+    heading.append(title);
+    if (!exceptions.length) heading.append(note);
     const count = document.createElement('span');
     count.className = 'exception-count';
     count.textContent = String(exceptions.length);
     summary.append(icon, heading, count);
     summary.setAttribute('aria-label', `不可调用区，${exceptions.length} 个账号`);
     details.append(summary);
-    if (!exceptions.length) {
-      const empty = document.createElement('p');
-      empty.className = 'monitor-group-empty';
-      empty.textContent = '暂无不可调用账号';
-      details.append(empty);
-    }
     if (exceptions.length) {
       const table = $('monitor-table-template').content.cloneNode(true);
       table.querySelector('table').setAttribute('aria-label', '不可调用账号监控');
@@ -1607,7 +1943,8 @@
     section.dataset.groupId = group.id;
     section.style.setProperty('--group-color', group.color);
     section.style.setProperty('--group-soft', group.soft);
-    const manageable = groupAccounts(group.id);
+    const manageable = groupAccounts(group.id).filter(matchesAccountFilter);
+    section.hidden = accountFilterActive() && !manageable.length;
     const header = document.createElement('div');
     header.className = 'group-header';
 
@@ -1619,9 +1956,7 @@
     const titleText = document.createElement('div');
     const heading = document.createElement('h3');
     heading.textContent = group.name;
-    const note = document.createElement('p');
-    note.textContent = group.callable === false ? '不参与调用 · 自动管理时关闭调度' : group.alwaysOn ? '持续开启 · 宿主临时状态自动恢复' : '前序组无可用账号后调用';
-    titleText.append(heading, note);
+    titleText.append(heading);
     title.append(order, titleText);
 
     const priority = document.createElement('span');
@@ -1640,12 +1975,12 @@
     expand.dataset.expanded = 'true';
     expand.setAttribute('aria-label', `折叠${group.name}`);
     actions.append(expand);
-    header.append(title, priority, availability, actions);
+    header.append(title, availability, priority, actions);
 
     const content = document.createElement('div');
     content.className = 'group-content';
     content.id = `group-content-${group.id}`;
-    content.hidden = collapsedGroups.has(group.id);
+    content.hidden = collapsedGroups.has(group.id) && !accountFilterActive();
     expand.dataset.expanded = String(!content.hidden);
     expand.setAttribute('aria-controls', content.id);
     expand.setAttribute('aria-expanded', String(!content.hidden));
@@ -1654,7 +1989,7 @@
     if (manageable.length === 0) {
       const empty = document.createElement('p');
       empty.className = 'empty-group';
-      empty.textContent = group.callable === false ? '新添加的账号默认放在这里；拖入调用组后才参与调用。' : '当前组暂无账号。';
+      empty.textContent = group.callable === false ? '新添加的账号会显示在这里' : '暂无账号，可将账号拖入此组';
       content.append(empty);
     }
     expand.addEventListener('click', () => {
@@ -1666,12 +2001,37 @@
       expand.setAttribute('aria-label', `${content.hidden ? '展开' : '折叠'}${group.name}`);
     });
     section.append(header, content);
-    const summary = document.createElement('p');
+    const ordinary = !group.alwaysOn && group.callable !== false;
+    const summary = document.createElement(ordinary ? 'details' : 'p');
     summary.className = 'group-settings-summary';
     const rule = currentRule(group.id);
-    summary.textContent = group.callable === false ? '不参与调用 · 自动管理时关闭调度 · 优先级 99'
-      : group.alwaysOn ? `独立并行 · 重试基准 ${rule.cooldown_seconds} 秒 · 优先级 ${groupPriority(group.id)}`
-        : `连续 ${confirmWindows(rule.trigger_samples)} 个完整异常窗口停用 · 1 个完整非异常窗口恢复 · 实时 ${rule.instant_eviction_enabled ? `${rule.instant_eviction_samples} 次窗口命中 ${rule.instant_eviction_hits} 次` : '未启用'} · 重试基准 ${rule.cooldown_seconds} 秒${group.special && rule.exclusive_rate_below > 0 ? ` · 独占倍率 < ${rule.exclusive_rate_below}× · 独占缓存 ≥ ${Number(((rule.exclusive_min_cache_ratio || .8) * 100).toFixed(1))}% · 独占首字 ≤ ${rule.exclusive_max_average_first_token_ms || 10000} ms` : ''}`;
+    const scheduling = savedScheduling();
+    const preference = !group.special ? '' : scheduling.strategy === 'score' ? ' · 优先组按综合评分择优'
+      : rule.exclusive_rate_below > 0 ? ` · 独占倍率 < ${rule.exclusive_rate_below}× · 独占缓存 ≥ ${Number(((rule.exclusive_min_cache_ratio || .8) * 100).toFixed(1))}% · 独占首字 ≤ ${rule.exclusive_max_average_first_token_ms || 10000} ms` : '';
+    if (ordinary) {
+      const key = activePlatform + '/' + group.id;
+      const headline = document.createElement('summary');
+      const more = document.createElement('span');
+      more.className = 'account-rule-toggle';
+      const detail = document.createElement('p');
+      const role = group.special ? '普通组优先调用' : '前序组无可用账号时接替';
+      detail.textContent = `${role} · 实时切除${rule.instant_eviction_enabled ? ` ${rule.instant_eviction_samples} 次窗口命中 ${rule.instant_eviction_hits} 次` : '未启用'} · 重试基准 ${rule.cooldown_seconds} 秒${preference}`;
+      const conditions = document.createElement('span');
+      const recovery = document.createElement('span');
+      recovery.textContent = `${scheduling.recovery_windows} 个完整非异常窗口恢复`;
+      conditions.append(`连续 ${confirmWindows(rule.trigger_samples)} 个完整异常窗口停用，`, recovery);
+      headline.append(conditions, more);
+      summary.open = expandedGroupRules.has(key);
+      more.textContent = summary.open ? '收起' : '详情';
+      summary.append(headline, detail);
+      summary.addEventListener('toggle', () => {
+        if (summary.open) expandedGroupRules.add(key);
+        else expandedGroupRules.delete(key);
+        more.textContent = summary.open ? '收起' : '详情';
+      });
+    } else {
+      summary.textContent = group.alwaysOn ? `独立并行调用，宿主临时异常时按 ${rule.cooldown_seconds} 秒基准重试` : '不参与调用，自动管理时关闭宿主调度';
+    }
     header.after(summary);
     section.addEventListener('dragover', (event) => {
       if (draggedAccountId && accounts.some((account) => account.id === draggedAccountId && account.group !== group.id)) {
@@ -1686,15 +2046,9 @@
       section.classList.remove('drag-over');
       const account = accounts.find((item) => item.id === draggedAccountId);
       if (account && !busy && configLoaded && runtimeReady && account.group !== group.id) {
-        const oldGroup = account.group;
-        account.group = group.id;
-        if (!await saveConfig(false)) {
-          account.group = oldGroup;
-        } else if (account) {
-          const saved = accounts.find((item) => item.id === account.id);
-          if (saved) resetAccountQualityAfterPlacementChange(saved);
-        }
-        renderGroups();
+        try {
+          await commitAccountChanges([{ before: account, after: { ...account, group: group.id } }], true);
+        } catch (error) { showMessage(error.message, 'error'); }
       }
     });
     return section;
@@ -1718,6 +2072,7 @@
 
   function renderGroups() {
     renderPlatformOptions();
+    nextMaintenanceEnd = Math.min(...accounts.filter(underMaintenance).map((account) => account.maintenanceUntil * 1000));
     const list = $('groups-list');
     list.replaceChildren(...sortedGroups().map(renderGroup));
     $('account-count').textContent = String(visibleAccounts().length);
@@ -1740,7 +2095,7 @@
   function isCallable(account) {
     if (previewMode) return account.resolved && account.type === 'apikey' && account.schedulable && !account.availability;
     return automationEnabled && account.group !== 'temporary' && account.schedulable &&
-      (['ready', 'sampling', 'pending'].includes(account.state) || account.state === 'collection_wait' && !account.availability ||
+      (['ready', 'sampling', 'pending', 'capacity_fill'].includes(account.state) || account.state === 'collection_wait' && !account.availability ||
         account.diagnostics?.trial === true && account.state === 'recovering');
   }
 
@@ -1754,6 +2109,10 @@
       : account.desiredSchedulable === false ? { key: 'stopped', label: '组内停止调用' } : { key: 'monitor', label: '未启用管理' };
     if (account.state === 'manual_change') return { key: 'manual', label: `手动操作 · 调度${account.schedulable ? '开启' : '关闭'}` };
     if (account.state === 'account_error') return { key: 'account-error', label: '账号异常 · 需人工处理' };
+    if (account.state === 'maintenance') return { key: 'stopped', label: stateLabels.maintenance };
+    if (account.state === 'score_wait') return { key: 'waiting', label: stateLabels.score_wait };
+    if (account.state === 'capacity_fill') return account.schedulable
+      ? { key: 'calling', label: stateLabels.capacity_fill } : { key: 'waiting', label: '等待补位' };
     if (account.state === 'temporary_retry') return { key: 'retrying', label: '临时异常 · 退避重试' };
     if (account.state === 'recovery_wait') return { key: 'waiting', label: '重试到期 · 等待前序组' };
     if (account.state === 'unavailable') return { key: 'unavailable', label: '宿主不可调用' };
@@ -1777,6 +2136,21 @@
     const exceptions = visible.filter(isUnavailable).length;
     const needsRate = visible.filter((account) => account.status !== 'exception' && effectiveRate(account) === null).length;
     const callable = visible.filter(isCallable).length;
+    const ratio = monitorEnabled() && samplingActive && visible.length ? callable * 100 / visible.length : null;
+    const setup = $('overview-setup');
+    const needConnection = !savedConfig?.admin_url || !savedConfig?.admin_api_key;
+    setup.hidden = !configLoaded || monitorEnabled() || (!needConnection && accounts.length > 0);
+    setup.href = needConnection ? '#view-connection' : '#view-groups';
+    setup.textContent = needConnection ? '配置管理连接 →' : '添加监控账号 →';
+    $('overview-fraction').hidden = !setup.hidden;
+    setText('overview-platform', !setup.hidden ? (needConnection ? '尚未连接' : '等待添加账号') : platformNames[activePlatform] || activePlatform);
+    setText('overview-availability', ratio === null ? '—' : Math.round(ratio) + '%');
+    setText('overview-fraction', ratio !== null ? `${callable} / ${visible.length} 个可调用`
+      : !visible.length ? '尚无监控账号' : monitorEnabled() ? '等待采样' : '监控未启动');
+    $('availability-arc').setAttribute('stroke-dasharray', `${ratio ?? 0} 100`);
+    $('availability-arc').style.visibility = ratio ? 'visible' : 'hidden';
+    $('overview-exception').parentElement.classList.toggle('is-zero', exceptions === 0);
+    $('overview-needs-rate').parentElement.classList.toggle('is-zero', needsRate === 0);
     $('overview-total').textContent = String(visible.length);
     $('overview-callable').textContent = String(callable);
     $('overview-exception').textContent = String(exceptions);
@@ -1800,6 +2174,9 @@
     if (['stable', 'unknown'].includes(overallMonitoring.state) && ['watch', 'degrading'].includes(metrics.trend)) {
       overall.textContent = labels[metrics.trend];
     }
+    overall.dataset.tone = overall.textContent === labels.stable ? 'good'
+      : ['watch','degrading','frequent_switch','anomaly_detected'].some((key) => labels[key] === overall.textContent) ? 'warn'
+      : ['unavailable','error'].includes(overallMonitoring.state) ? 'bad' : 'neutral';
     renderMonitoringTrend(metrics.history);
   }
 
@@ -1815,16 +2192,22 @@
     const latest = points[points.length - 1];
     const percent = (value) => Number.isFinite(value) ? `${Math.round(value * 100)}%` : '—';
     const charts = [
-      { icon: '↻', label: '窗口切换', value: latest.switch_count ?? 0, detail: '统计窗口内主调度切换', key: 'switch_count', colour: 'var(--blue)' },
-      { icon: '▦', label: '账号总数', value: latest.managed_accounts ?? '—', detail: '全部平台的监控账号', key: 'managed_accounts', colour: 'var(--blue)' },
-      { icon: '⚠', label: '异常率', value: percent(latest.abnormal_ratio), detail: `${latest.abnormal_accounts ?? 0} 个账号异常`, key: 'abnormal_ratio', colour: 'var(--gold)' },
-      { icon: '●', label: '可调用率', value: percent(latest.callable_ratio), detail: `${latest.callable_accounts ?? 0} 个账号可调用`, key: 'callable_ratio', colour: 'var(--green)' },
+      { path: 'M3 7h17l-4-4m5 14H4l4 4', label: '窗口切换', value: latest.switch_count ?? '—', detail: '窗口内主调度切换', key: 'switch_count', colour: 'var(--blue)' },
+      { path: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z', label: '账号总数', value: latest.managed_accounts ?? '—', detail: '全部平台监控账号', key: 'managed_accounts', colour: '#7463bd' },
+      { path: 'M12 3 2 20h20ZM12 9v4m0 3v.1', label: '异常率', value: percent(latest.abnormal_ratio), detail: latest.abnormal_accounts == null ? '异常数量未知' : `${latest.abnormal_accounts} 个账号异常`, key: 'abnormal_ratio', colour: '#bb7016' },
+      { path: 'M2 12h5l3-8 4 16 3-8h5', label: '可调用率', value: percent(latest.callable_ratio), detail: latest.callable_accounts == null ? '可调用数量未知' : `${latest.callable_accounts} 个账号可调用`, key: 'callable_ratio', colour: 'var(--accent)' },
     ];
     $('monitoring-trend-list').replaceChildren(...charts.map((chart) => {
       const item = document.createElement('li');
       const icon = document.createElement('span');
       icon.className = 'monitoring-trend-icon';
-      icon.textContent = chart.icon;
+      const symbol = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      symbol.setAttribute('viewBox', '0 0 24 24');
+      symbol.setAttribute('aria-hidden', 'true');
+      const path = document.createElementNS(symbol.namespaceURI, 'path');
+      path.setAttribute('d', chart.path);
+      symbol.append(path);
+      icon.append(symbol);
       icon.style.color = chart.colour;
       const label = document.createElement('strong');
       label.textContent = chart.label;
@@ -1835,12 +2218,12 @@
       detail.className = 'monitoring-trend-detail';
       detail.textContent = chart.detail;
       detail.title = runtimeTime(Date.parse(latest.time));
-      item.append(icon, label, value, detail, makeTrendChart(points, chart.key, chart.colour));
+      item.append(icon, label, value, detail, makeTrendChart(points, chart.key, chart.colour, chart.label));
       return item;
     }));
   }
 
-  function makeTrendChart(points, key, colour) {
+  function makeTrendChart(points, key, colour, label) {
     const width = 220, height = 42, padding = 3;
     const samples = points.filter((point) => Number.isFinite(point[key]) && Number.isFinite(Date.parse(point.time)));
     const values = samples.map((point) => point[key]);
@@ -1855,7 +2238,8 @@
     svg.setAttribute('class', 'monitoring-trend-chart');
     svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
     svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', `${key} 最近 ${values.length} 个周期趋势`);
+    svg.setAttribute('aria-label', `${label}最近 ${values.length} 个快照的趋势`);
+    svg.setAttribute('preserveAspectRatio', 'none');
     svg.style.color = colour;
     const baseline = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     baseline.setAttribute('class', 'trend-baseline');
@@ -1867,7 +2251,12 @@
     const linePath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     linePath.setAttribute('d', line);
     linePath.style.stroke = colour;
-    svg.append(baseline, areaPath, linePath);
+    const last = document.createElementNS(svg.namespaceURI, 'circle');
+    last.setAttribute('cx', String(x(values.length - 1)));
+    last.setAttribute('cy', String(y(values.at(-1))));
+    last.setAttribute('r', '3');
+    last.setAttribute('fill', 'currentColor');
+    svg.append(baseline, areaPath, linePath, last);
     return svg;
   }
 
@@ -1883,8 +2272,10 @@
       heading.textContent = `${item.previous_name || `账号 ${item.previous_account_id || '—'}`} → ${item.selected_name || `账号 ${item.selected_account_id}`}`;
       const detail = document.createElement('p');
       const duration = Number.isInteger(item.duration_ms) && item.duration_ms >= 0 ? `${item.duration_ms} ms` : '耗时未知';
-      detail.textContent = `${runtimeTime(Date.parse(item.time))} · ${platformNames[item.platform] || item.platform || '平台'} · ${duration} · ${safeText(item.reason, '')}`;
-      entry.append(heading, detail);
+      const stamp = document.createElement('time');
+      stamp.textContent = `${runtimeTime(Date.parse(item.time))} · ${platformNames[item.platform] || item.platform || '平台'} · ${duration}`;
+      detail.textContent = safeText(item.reason, '');
+      entry.append(heading, stamp, detail);
       return entry;
     }));
   }
@@ -1897,18 +2288,28 @@
     $('audit-list').replaceChildren(...configAudit.map((entry) => {
       const section = document.createElement('article');
       section.className = 'audit-entry';
-      const heading = document.createElement('strong');
-      heading.textContent = `${runtimeTime(Date.parse(entry.time))} · ${entry.executor || '执行节点'}`;
+      const heading = document.createElement('header');
+      const time = document.createElement('time');
+      time.textContent = runtimeTime(Date.parse(entry.time));
+      const executor = document.createElement('span');
+      executor.textContent = '执行节点 · ' + safeText(entry.executor, '未知');
+      const changes = Array.isArray(entry.changes) ? entry.changes : [];
+      const total = document.createElement('span');
+      total.textContent = `${changes.length} 项变更`;
+      heading.append(time, executor, total);
       const list = document.createElement('ul');
-      for (const change of Array.isArray(entry.changes) ? entry.changes : []) {
+      for (const change of changes) {
         const item = document.createElement('li');
         const scope = document.createElement('strong');
         scope.textContent = `${change.scope} / ${change.field}`;
+        const values = document.createElement('span');
+        values.className = 'audit-values';
         const before = document.createElement('code');
         before.textContent = change.before;
         const after = document.createElement('code');
         after.textContent = change.after;
-        item.append(scope, '：', before, ' → ', after);
+        values.append(before, ' → ', after);
+        item.append(scope, values);
         list.append(item);
       }
       section.append(heading, list);
@@ -1943,6 +2344,8 @@
   function updateAutomationGate() {
     const missing = accounts.filter((account) => account.group !== 'temporary' && effectiveRate(account) === null).length;
     const managementDisabled = !configLoaded || busy || !runtimeReady;
+    statistics?.setAvailable(!managementDisabled && Boolean(savedBridgeConfig?.admin_url &&
+      savedBridgeConfig?.admin_api_key && savedBridgeConfig?.account_ids?.length));
     const settingsDisabled = managementDisabled || monitorEnabled();
     const accountConfigDisabled = managementDisabled;
     const button = $('automation-toggle');
@@ -1960,7 +2363,10 @@
     $('runtime-automation-state').textContent = automationEnabled ? '已启用' : '未启用';
     $('new-account-id').disabled = accountConfigDisabled;
     $('add-account-button').disabled = accountConfigDisabled;
-    for (const control of document.querySelectorAll('#view-rules input, #feishu-receive-id-type, #save-rules, #reset-rules, #sort-direction, #delete-account-confirm')) control.disabled = settingsDisabled;
+    updateBatchControls();
+    $('edit-maintenance').disabled = $('edit-until').disabled = accountConfigDisabled;
+    for (const control of document.querySelectorAll('#view-rules input, #scheduling-strategy, #feishu-receive-id-type, #save-rules, #reset-rules, #sort-direction, #delete-account-confirm')) control.disabled = settingsDisabled;
+    updateFeishuTestControls();
     for (const control of document.querySelectorAll('#edit-group, #edit-fallback, input[name="rate_mode"], #edit-fixed-rate, #edit-save-button, .row-edit')) control.disabled = accountConfigDisabled;
     for (const control of document.querySelectorAll('.row-remove')) control.disabled = settingsDisabled;
     for (const control of document.querySelectorAll('#view-connection input, #save-config, #test-connection')) control.disabled = settingsDisabled;
@@ -1977,11 +2383,19 @@
     $('dialog-meta').textContent = `ID ${account.id} · ${platformNames[account.platform] || account.platform} · API Key`;
     $('dialog-avatar').textContent = account.letter || account.name.slice(0, 1).toUpperCase();
     $('dialog-status').textContent = accountState(account);
+    $('dialog-status').classList.toggle('needs-attention', accountNeedsAttention(account));
+    $('dialog-status').classList.toggle('inactive', !monitorEnabled());
     const hasUpstream = Number.isFinite(account.upstreamRate);
     $('dialog-upstream').textContent = hasUpstream ? `当前上游倍率：${number(account.upstreamRate)}`
       : '上游不支持或尚未返回有效倍率时，使用默认 1.0×';
     $('edit-group').replaceChildren(...groups.map((group) => new Option(`${group.name} · 优先级 ${groupPriority(group.id)}`, group.id)));
     $('edit-group').value = account.group;
+    $('edit-maintenance').value = '';
+    $('edit-maintenance').querySelector('[value="clear"]').hidden = !underMaintenance(account);
+    $('edit-until').value = '';
+    $('edit-until').hidden = true;
+    $('edit-maintenance-note').textContent = (underMaintenance(account) ? maintenanceText(account.maintenanceUntil) + '。' : '') +
+      '自动管理时暂停调用，到期后按规则重评（本地时间）。';
     $('edit-fallback').checked = account.fallback === true;
     const mode = account.rateMode === 'fixed' ? 'fixed' : 'upstream';
     const upstreamChoice = document.querySelector('input[name="rate_mode"][value="upstream"]');
@@ -1993,16 +2407,21 @@
     $('account-dialog').showModal();
   }
 
-  function addAccount(id) {
+  function validateNewAccountID(id) {
     if (!configLoaded || busy) return '正在加载或保存配置，请稍后添加账号。';
     if (automationEnabled && !savedConfig?.admin_url) return '启用监控后，请先配置并保存管理连接再添加账号。';
     if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return '账号 ID 需为有效正整数。';
     if (accounts.some((account) => account.id === id)) return `账号 ${id} 已在监控列表中。`;
+    if (accounts.length >= 100) return '最多管理 100 个账号，请先移除不再需要的账号。';
+    return '';
+  }
+  const newAccountChange = (id) => ({ after: { id, platform: 'unknown', group: 'temporary', rateMode: 'upstream' } });
+  function addAccount(id) {
+    clearAccountFilter();
     accounts.push({ id, name: `监控账号 ${id}`, platform: 'unknown', group: 'temporary', fallback: false, status: 'ready', fixedRate: 1, accountRate: null, upstreamRate: null, cache: null, calls: 0, letter: id.slice(-2), rateMode: 'upstream', desiredSchedulable: null, resolved: false });
     activePlatform = 'unknown';
     platformSelected = false;
     renderGroups();
-    return '';
   }
 
   function normalizeNewAccount(account) {
@@ -2019,11 +2438,11 @@
     return keys.length === Object.keys(b).length &&
       keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && sameData(a[key], b[key]));
   }
-  function safeText(value, fallback = '未知') {
+  function safeText(value, fallback = '未知', limit = 1500) {
     if (typeof value !== 'string' || !value.trim()) return fallback;
     let result = value;
     for (const secret of [...secrets].sort((a, b) => b.length - a.length)) result = result.split(secret).join('[密钥已隐藏]');
-    return result.replace(/Bearer\s+[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [已隐藏]').slice(0, 1500);
+    return result.replace(/Bearer\s+[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [已隐藏]').slice(0, limit);
   }
   function safeHttpURL(value) {
     const text = typeof value === 'string' ? value.trim() : '';
@@ -2035,11 +2454,20 @@
       return '';
     }
   }
+  let feedbackTimer;
+  function hideFeedback() {
+    window.clearTimeout(feedbackTimer);
+    $('action-feedback').hidden = true;
+  }
+  $('dismiss-feedback').addEventListener('click', hideFeedback);
   function showMessage(message, kind = '') {
+    hideFeedback();
+    if (!message) return;
     const target = $('action-message');
-    target.textContent = message;
-    target.className = `inline-error ${kind}`.trim();
-    target.hidden = !message;
+    target.textContent = safeText(message);
+    target.className = kind;
+    $('action-feedback').hidden = false;
+    feedbackTimer = window.setTimeout(hideFeedback, kind === 'success' ? 3500 : 10000);
   }
   function notify(type, extra = {}) {
     if (!available || disposed) return;
@@ -2090,6 +2518,7 @@
     config.platform_group_rules = isObject(value.platform_group_rules) ? copy(value.platform_group_rules) : {};
     config.platform_quality_grades = isObject(value.platform_quality_grades) ? copy(value.platform_quality_grades) : {};
     config.platform_fallback_limit = isObject(value.platform_fallback_limit) ? copy(value.platform_fallback_limit) : {};
+    config.platform_scheduling = isObject(value.platform_scheduling) ? copy(value.platform_scheduling) : {};
     return config;
   }
   function setField(id, value) {
@@ -2107,11 +2536,15 @@
       minimumInputTokens: null, excludedSmall: null, excludedUnknown: null,
       averageFirstTokenMs: null, firstTokenLimitReached: false, diagnostics: null,
       state: account.state === 'unsupported' ? 'unsupported' : 'observing', status: 'ready',
-      reason: '', availability: '', syncError: '', schedulable: null, priority: null };
+      reason: '', availability: '', syncError: '', schedulingScore: null, schedulable: null, priority: null };
   }
-  function applyConfig(value) {
+  function rememberBridgeConfig(value) {
     savedBridgeConfig = copy(value || {});
     delete savedBridgeConfig.account_request;
+    delete savedBridgeConfig.update_check;
+    delete savedBridgeConfig.feishu_test;
+    delete savedBridgeConfig.statistics_request;
+    delete savedBridgeConfig.panel_receipt;
     // The host masks secret-named fields in its audit log. Do not send an
     // existing webhook back under the older, unmasked field name.
     if (savedBridgeConfig.feishu_webhook) {
@@ -2120,10 +2553,22 @@
     }
     const config = normalizeConfig(savedBridgeConfig);
     if (savedConfig && (savedConfig.admin_url !== config.admin_url || savedConfig.admin_api_key !== config.admin_api_key ||
+        savedConfig.executor_hostname !== config.executor_hostname ||
+        JSON.stringify(savedConfig.account_ids) !== JSON.stringify(config.account_ids))) {
+      statistics?.reset();
+      finishStatistics(null, '账号或管理连接已变化，请重新查询。');
+      replay?.render({}, config);
+    }
+    return config;
+  }
+  function applyConfig(value, { connection = true, rules = true } = {}) {
+    const config = rememberBridgeConfig(value);
+    if (savedConfig && (savedConfig.admin_url !== config.admin_url || savedConfig.admin_api_key !== config.admin_api_key ||
         savedConfig.executor_hostname !== config.executor_hostname)) {
       // A numeric account ID on a new host can refer to a different account.
       samplingRevision++;
       accounts = [];
+      clearAccountFilter();
       runtimeAccountRequest = null;
       if ($('account-request-dialog').open) $('account-request-dialog').close();
       if ($('runtime-detail-dialog').open) $('runtime-detail-dialog').close();
@@ -2138,38 +2583,58 @@
       accounts = accounts.map(clearAccountSession);
       renderPreview(null);
     }
+    if (savedConfig && feishuFields.some(([, key]) => savedConfig[key] !== config[key])) {
+      pendingFeishuTest = null;
+      setText('feishu-test-status', '');
+    }
     savedConfig = copy(config);
     rememberConfigSecrets(config);
-    for (const [id, key] of Object.entries(ruleSettings)) setField(id, config[key]);
+    if (rules) {
+      for (const [id, key] of Object.entries(ruleSettings)) setField(id, config[key]);
+      const instant = config.group_rules.excellent || config.rule;
+      setField('instant-eviction-enabled', instant.instant_eviction_enabled !== false);
+      setField('instant-eviction-samples', instant.instant_eviction_samples || 5);
+      setField('instant-eviction-hits', instant.instant_eviction_hits || 3);
+      setField('instant-eviction-cache', Number.isFinite(instant.instant_eviction_cache_ratio) ? instant.instant_eviction_cache_ratio * 100 : 50);
+      setField('instant-eviction-ttft', msToSeconds(instant.instant_eviction_ttft_ms || 60000));
+    }
     $('feishu-migration-note').hidden = !config.feishu_webhook_secret && !config.feishu_secret;
     updateFeishuReceiver();
     renderEventAccountFilter();
-    setField('admin-url', config.admin_url);
-    setField('admin-api-key', config.admin_api_key);
+    if (connection) {
+      setField('admin-url', config.admin_url);
+      setField('admin-api-key', config.admin_api_key);
+    }
     setField('account-ids', config.account_ids.join(', '));
-    setField('poll-seconds', config.poll_seconds);
     setField('window-minutes', config.window_minutes);
-    setField('timeout-seconds', config.timeout_seconds);
     setField('collect-cache', true);
     setField('cooldown-seconds', config.rule.cooldown_seconds);
     setField('action', config.rule.action);
     setField('priority-penalty', config.rule.priority_penalty);
     setField('rate-source', config.rule.rate_source);
     setField('automation-enabled', config.automation_enabled);
-    const instant = config.group_rules.excellent || config.rule;
-    setField('instant-eviction-enabled', instant.instant_eviction_enabled !== false);
-    setField('instant-eviction-samples', instant.instant_eviction_samples || 5);
-    setField('instant-eviction-hits', instant.instant_eviction_hits || 3);
-    setField('instant-eviction-cache', Number.isFinite(instant.instant_eviction_cache_ratio) ? instant.instant_eviction_cache_ratio * 100 : 50);
-    setField('instant-eviction-ttft', msToSeconds(instant.instant_eviction_ttft_ms || 60000));
     baseGroupPriorities = copy(config.group_priorities);
     platformGroupPriorities = copy(config.platform_group_priorities);
     groupRules = copy(config.group_rules);
     platformGroupRules = copy(config.platform_group_rules);
     platformQualityGrades = copy(config.platform_quality_grades || {});
     platformFallbackLimits = copy(config.platform_fallback_limit || {});
+    platformScheduling = copy(config.platform_scheduling || {});
     automationEnabled = Boolean(config.automation_enabled);
     previewMode = Boolean(config.preview_mode);
+    applyAccountSettings(config);
+    configLoaded = true;
+    renderGroups();
+    renderRuleEditor();
+    updateAddAccountControls();
+    const configured = Boolean(config.admin_url && config.admin_api_key);
+    setText('connection-state', configured ? '已配置' : '未配置');
+    $('connection-state').classList.toggle('is-configured', configured);
+    setText('connection-message', previewMode ? '停止预演后可编辑。' : automationEnabled ? '停止监控后可编辑。'
+      : configured ? '连接配置已加载。' : '请填写并保存管理连接。');
+    updateAutomationGate();
+  }
+  function applyAccountSettings(config) {
     const settingByID = new Map((Array.isArray(config.account_settings) ? config.account_settings : [])
       .filter((setting) => setting && setting.account_id != null).map((setting) => [String(setting.account_id), setting]));
     const configured = new Set(config.account_ids.map(String));
@@ -2182,22 +2647,18 @@
       const fixedRate = typeof setting?.fixed_rate === 'number' ? setting.fixed_rate : null;
       const desiredSchedulable = typeof setting?.desired_schedulable === 'boolean' ? setting.desired_schedulable : null;
       const fallback = setting?.fallback === true;
-      if (!accounts.some((account) => account.id === key)) accounts.push({ id: key, name: `账号 ${id}`, platform: setting?.platform || 'unknown', group, fallback, status: 'ready', state: 'unknown', fixedRate: fixedRate ?? 1, accountRate: null, upstreamRate: null, cache: null, calls: 0, letter: key.slice(-2), rateMode, desiredSchedulable });
+      const maintenanceUntil = setting?.maintenance_until || 0;
+      if (!accounts.some((account) => account.id === key)) accounts.push({ id: key, name: `账号 ${id}`, platform: setting?.platform || 'unknown', group, fallback, maintenanceUntil, status: 'ready', state: 'unknown', fixedRate: fixedRate ?? 1, accountRate: null, upstreamRate: null, cache: null, calls: 0, letter: key.slice(-2), rateMode, desiredSchedulable });
       else {
         const account = accounts.find((item) => item.id === key);
         account.group = group;
         account.fallback = fallback;
+        account.maintenanceUntil = maintenanceUntil;
         account.rateMode = rateMode;
         account.fixedRate = fixedRate ?? 1;
         account.desiredSchedulable = desiredSchedulable;
       }
     }
-    configLoaded = true;
-    renderGroups();
-    renderRuleEditor();
-    updateAddAccountControls();
-    $('connection-message').textContent = config.admin_url ? '连接配置已加载。' : '尚未配置管理连接。';
-    updateAutomationGate();
   }
   function rememberConfigSecrets(config) {
     for (const secret of [config.admin_api_key, config.feishu_app_secret, config.feishu_webhook_secret, config.feishu_secret]) {
@@ -2212,19 +2673,73 @@
       : '请填写此应用下以 ou_ 开头的个人 Open ID。接收人须在应用可用范围内。');
   }
 
-  function readConfig(rulePlatform = null) {
+  function updateFeishuTestControls() {
+    const summary = $('feishu-daily-summary');
+    $('feishu-summary-hour').disabled = summary.disabled || !summary.checked;
+    const config = savedConfig;
+    const dirty = config && feishuFields.some(([id, key]) => {
+      const field = $(id);
+      return field.type === 'checkbox' ? field.checked !== config[key] : field.value !== String(config[key]);
+    });
+    const target = config?.feishu_receive_id;
+    const label = config?.feishu_receive_id_type === 'chat_id' ? '群聊' : '个人';
+    setText('feishu-test-target', target ? '已保存的' + label + ' · ' + safeText(target) : '尚未保存接收对象');
+    const reason = !available ? '请从宿主的插件配置入口打开此页。'
+      : !configLoaded || !runtimeReady ? '请等待插件运行状态就绪。'
+      : previewMode ? '预演期间不发送测试消息。'
+      : dirty ? '飞书配置有改动，请先保存规则。'
+      : !target || !config.feishu_app_id || !config.feishu_app_secret ? '请先填写并保存应用凭据和接收 ID。' : '';
+    $('feishu-test-send').disabled = Boolean(reason || busy || pendingFeishuTest);
+    setText('feishu-test-hint', reason || '仅向已保存的对象发送一条测试消息。关闭监控或通知时也能测试，不影响告警冷却。');
+  }
+
+  function showFeishuTestStatus(state, message) {
+    if (state !== 'running') pendingFeishuTest = null;
+    $('feishu-test-status').dataset.state = state;
+    setText('feishu-test-status', message);
+    updateFeishuTestControls();
+  }
+
+  function receiveFeishuTest(result) {
+    if (!pendingFeishuTest?.deadline || result?.token !== pendingFeishuTest.token) return;
+    if (result.state === 'done') showFeishuTestStatus('done', '飞书已接受测试消息，请在目标会话中确认。');
+    if (result.state === 'failed') showFeishuTestStatus('failed', '测试失败，' + safeText(result.error || result.message, '请检查应用权限和接收 ID。'));
+  }
+
+  async function sendFeishuTest() {
+    updateFeishuTestControls();
+    if ($('feishu-test-send').disabled) return;
+    const id = crypto.getRandomValues(new Uint32Array(4)).join('-');
+    pendingFeishuTest = { token: id };
+    busy = true;
+    showFeishuTestStatus('running', '正在发送测试消息…');
+    updateAddAccountControls();
+    try {
+      await request('config.save', { config: { ...savedBridgeConfig, feishu_test: id } });
+      pendingFeishuTest.deadline = Date.now() + 20000;
+      refreshStatus();
+    } catch (error) {
+      if (!disposed) showFeishuTestStatus('failed', '未确认发送结果，' + safeText(error.message, '请核对目标会话。'));
+    } finally {
+      busy = false;
+      updateAddAccountControls();
+    }
+  }
+
+  function readConfig(rulePlatform, connection) {
     if (rulePlatform !== null) capturePlatformRules();
     const config = savedConfig || defaults;
     const settings = {};
     for (const [id, key] of Object.entries(ruleSettings)) {
       const input = $(id);
-      if (rulePlatform === null) settings[key] = config[key];
+      if (rulePlatform === null || (key === 'feishu_summary_hour' && !settings.feishu_daily_summary)) settings[key] = config[key];
       else if (input.type === 'checkbox') settings[key] = input.checked;
       else if (input.type === 'password') settings[key] = input.value;
       else if (input.type !== 'number') settings[key] = input.value.trim();
       else {
         if (!input.value || !input.checkValidity()) {
           input.reportValidity();
+          if (key === 'feishu_summary_hour') throw new Error('每日汇总小时须为 0 至 23 的整数（北京时间）。');
           throw new Error('请检查采集时限和飞书冷却参数。');
         }
         settings[key] = input.valueAsNumber;
@@ -2245,17 +2760,14 @@
       if (config.feishu_webhook_secret) settings.feishu_webhook_secret = config.feishu_webhook_secret;
       if (config.feishu_secret) settings.feishu_secret = config.feishu_secret;
     }
-    const platformRules = (saved, drafts) => {
+    const platformRules = (saved, drafts, defaults) => {
       const result = copy(saved || {});
       if (rulePlatform !== null) {
-        if (Object.hasOwn(drafts, rulePlatform)) result[rulePlatform] = copy(drafts[rulePlatform]);
+        if (Object.hasOwn(drafts, rulePlatform) && !(defaults && sameData(drafts[rulePlatform], defaults))) result[rulePlatform] = copy(drafts[rulePlatform]);
         else delete result[rulePlatform];
       }
       return result;
     };
-    for (const id of ['poll-seconds', 'timeout-seconds']) {
-      if (!$(id).value.trim() || !$(id).checkValidity()) { $(id).reportValidity(); throw new Error('请填写有效的采集间隔和请求超时。'); }
-    }
     const ids = accounts.map((account) => Number(account.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
     const rule = copy(config.rule);
     if (rulePlatform !== null) {
@@ -2267,15 +2779,16 @@
     const invalid = accounts.filter((account) => account.group !== 'temporary' && account.rateMode === 'fixed' && !Number.isFinite(account.fixedRate));
     if (invalid.length) throw new Error(`以下账号进入调用组前必须填写固定倍率：${invalid.map((account) => account.id).join('、')}`);
     return {
-      admin_url: $('admin-url').value.trim(), admin_api_key: $('admin-api-key').value.trim(), account_ids: ids,
-      poll_seconds: Number($('poll-seconds').value) || 60, window_minutes: Number($('window-minutes').value) || 15,
-      timeout_seconds: Number($('timeout-seconds').value) || 15, upstream_rates_enabled: true,
+      admin_url: connection ? $('admin-url').value.trim() : config.admin_url,
+      admin_api_key: connection ? $('admin-api-key').value.trim() : config.admin_api_key,
+      account_ids: ids, window_minutes: config.window_minutes, upstream_rates_enabled: true,
       ...settings, automation_enabled: automationEnabled, preview_mode: previewMode,
       executor_hostname: savedConfig?.executor_hostname || runtimeHostname || '',
       account_settings: accounts.map((account) => ({ account_id: Number(account.id), group: groupFor(account.group)?.id || 'temporary',
         platform: account.platform === 'unknown' ? '' : account.platform,
         rate_mode: account.rateMode === 'fixed' ? 'fixed' : 'upstream',
         ...(account.fallback === true ? { fallback: true } : {}),
+        ...(account.maintenanceUntil ? { maintenance_until: account.maintenanceUntil } : {}),
         ...(typeof account.desiredSchedulable === 'boolean' ? { desired_schedulable: account.desiredSchedulable } : {}),
         ...(Number.isFinite(account.fixedRate) ? { fixed_rate: account.fixedRate } : {}) })),
       group_priorities: copy(baseGroupPriorities), group_rules: copy(groupRules),
@@ -2283,21 +2796,22 @@
       platform_group_rules: platformRules(config.platform_group_rules, platformGroupRules),
       platform_quality_grades: platformRules(config.platform_quality_grades, platformQualityGrades),
       platform_fallback_limit: platformRules(config.platform_fallback_limit, platformFallbackLimits),
+      platform_scheduling: platformRules(config.platform_scheduling, platformScheduling, defaultScheduling),
       rule,
     };
   }
-  async function saveConfig(test = false, rulePlatform = null) {
+  async function saveConfig({ test = false, connection = false, rulePlatform = null } = {}) {
     if (!configLoaded || busy || disposed) return false;
     try {
-      const config = readConfig(rulePlatform);
-      const drafts = [platformGroupRules, platformGroupPriorities, platformQualityGrades, platformFallbackLimits].map(copy);
+      const config = readConfig(rulePlatform, connection);
+      const drafts = [platformGroupRules, platformGroupPriorities, platformQualityGrades, platformFallbackLimits, platformScheduling].map(copy);
       if ((config.automation_enabled || config.preview_mode) && (!config.admin_url || !config.admin_api_key || !config.executor_hostname)) throw new Error('请先保存管理连接并等待运行状态就绪。');
       rememberConfigSecrets(config);
       busy = true;
       updateAddAccountControls();
       const response = await request('config.save', { config });
-      applyConfig(response.config);
-      const applied = [platformGroupRules, platformGroupPriorities, platformQualityGrades, platformFallbackLimits];
+      applyConfig(response.config, { connection, rules: rulePlatform !== null });
+      const applied = [platformGroupRules, platformGroupPriorities, platformQualityGrades, platformFallbackLimits, platformScheduling];
       for (const [index, draft] of drafts.entries()) {
         for (const [platform, value] of Object.entries(draft)) {
           if (platform !== rulePlatform) applied[index][platform] = value;
@@ -2312,7 +2826,12 @@
         $('connection-message').textContent = '连接诊断通过。';
       }
       return true;
-    } catch (error) { showMessage(error.message || '保存失败，请稍后重试。', 'error'); return false; }
+    } catch (error) {
+      const message = safeText(error.message, '保存失败，请稍后重试。');
+      if (connection) setText('connection-message', message);
+      showMessage(message, 'error');
+      return false;
+    }
     finally {
       busy = false;
       updateAddAccountControls();
@@ -2336,6 +2855,7 @@
       platform: raw.platform || previous?.platform || setting?.platform || 'unknown', type: raw.type,
       availability: samplingActive ? safeText(raw.availability_reason, '') : '',
       group: groupFor(setting?.group)?.id || previous?.group || 'temporary', fallback: hasSetting ? setting.fallback === true : raw.fallback === true,
+      maintenanceUntil: hasSetting ? setting.maintenance_until || 0 : raw.maintenance_until ?? previous?.maintenanceUntil ?? 0,
       fallbackState: samplingActive ? safeText(raw.fallback_state, '') : '',
       fallbackLimit: Number.isInteger(raw.fallback_limit) ? raw.fallback_limit : savedConfig?.platform_fallback_limit?.[raw.platform],
       status: ['paused', 'deprioritized', 'manual_change'].includes(state) ? 'exception' : 'ready',
@@ -2347,6 +2867,7 @@
       excludedUnknown: samplingActive && Number.isInteger(raw.excluded_unknown_requests) && raw.excluded_unknown_requests >= 0 ? raw.excluded_unknown_requests : null,
       sampleState: samplingActive ? raw.sample_state : null,
       rateMode: shownMode, reason: samplingActive ? safeText(raw.reason, '') : '',
+      schedulingScore: samplingActive && Number.isFinite(raw.scheduling_score) ? raw.scheduling_score : null,
       qualityGrade: samplingActive ? raw.quality_grade : null,
       qualityCounts: samplingActive ? {
         excellent: raw.quality_excellent_requests, good: raw.quality_good_requests,
@@ -2399,19 +2920,145 @@
       return item;
     }));
   }
+  function showUpdateStatus(state, message) {
+    $('update-status').dataset.state = state;
+    setText('update-status', message);
+    setText('update-current', runtimeReady ? $('top-version').textContent : '未运行');
+    $('update-result').hidden = state !== 'done';
+    $('update-retry').disabled = state === 'running';
+    setText('update-retry', state === 'running' ? '检查中…' : state === 'failed' ? '重试' : '再次检查');
+    if (state !== 'running') pendingUpdate = null;
+  }
+
+  function renderUpdateNotes(notes) {
+    const box = $('update-notes');
+    box.replaceChildren();
+    // Format the release template without interpreting remote HTML or loading links.
+    let code = false;
+    for (const line of safeText(notes, '', 12000).split(/\r?\n/)) {
+      if (line.startsWith('```')) { code = !code; continue; }
+      if (!line.trim()) continue;
+      const row = document.createElement(code ? 'code' : /^#{1,6}\s/.test(line) ? 'h4' : 'p');
+      row.textContent = code ? line : line.replace(/^#{1,6}\s+/, '').replace(/^[-*] /, '• ')
+        .replace(/\[([^\]]+)\]\(https?:\/\/[^)\s]+\)/g, '$1').replace(/\*\*([^*]+)\*\*|`([^`]+)`/g, '$1$2');
+      box.append(row);
+    }
+    if (!box.childElementCount) box.textContent = '该版本没有附加说明。';
+    box.scrollTop = 0;
+  }
+
+  function receiveUpdate(result) {
+    if (!pendingUpdate?.deadline || result?.token !== pendingUpdate.token || result.state === 'running') return;
+    const version = result.latest_version;
+    const root = 'https://github.com/RicePeng/sub2api-scheduling-plugin/releases';
+    if (result.state !== 'done' || !/^\d+\.\d+\.\d+$/.test(version) || typeof result.available !== 'boolean' ||
+        result.release_url !== `${root}/tag/v${version}`) {
+      showUpdateStatus('failed', '检查失败，' + safeText(result.error, '未能获取有效的正式版信息。'));
+      return;
+    }
+    const current = $('top-version').textContent.split('+')[0];
+    showUpdateStatus('done', result.available ? `发现新版本 v${version}`
+      : current === `v${version}` ? '当前已是最新正式版' : '当前版本高于最新正式版，无需升级');
+    setText('update-latest', `v${version}`);
+    const published = Date.parse(result.published_at);
+    setText('update-published', Number.isFinite(published) ? new Date(published).toLocaleDateString('zh-CN') : '');
+    renderUpdateNotes(result.notes);
+    setField('update-release-url', result.release_url);
+    const download = `${root}/download/v${version}/sub2api-scheduling-plugin-${version}.s2plugin`;
+    $('update-download').hidden = result.download_url !== download;
+    setField('update-download-url', result.download_url === download ? download : '');
+    $('update-guide').hidden = !result.available;
+  }
+
+  async function checkForUpdates() {
+    if (!$('update-dialog').open) $('update-dialog').showModal();
+    if (pendingUpdate) return;
+    setText('update-latest', '—');
+    setText('update-copy-status', '');
+    const blocked = !available ? '请从 Sub2API 的插件配置入口打开此页。'
+      : !configLoaded || busy ? '正在加载或保存配置，请稍后重试。'
+      : !runtimeReady ? '请先在宿主中启用插件，待运行状态就绪后重试。' : '';
+    if (blocked) return showUpdateStatus('failed', blocked);
+    const id = crypto.getRandomValues(new Uint32Array(4)).join('-');
+    pendingUpdate = { token: id };
+    showUpdateStatus('running', '正在检查更新…');
+    busy = true;
+    updateAddAccountControls();
+    try {
+      // Send only the last saved settings. Leave the user's current edits untouched.
+      await request('config.save', { config: { ...savedBridgeConfig, update_check: id } });
+      pendingUpdate.deadline = Date.now() + 20000;
+      refreshStatus();
+    } catch (error) {
+      if (!disposed) showUpdateStatus('failed', '检查失败，' + safeText(error.message, '请稍后重试。'));
+    } finally {
+      busy = false;
+      updateAddAccountControls();
+    }
+  }
+
+  async function copyUpdateURL(id) {
+    const input = $(id);
+    input.select();
+    try {
+      await navigator.clipboard.writeText(input.value);
+      setText('update-copy-status', '地址已复制。');
+    } catch (_) {
+      // The host may deny clipboard access in the sandboxed plugin frame.
+      input.focus();
+      input.select();
+      setText('update-copy-status', '地址已选中，请手动复制。');
+    }
+  }
+
+  function finishStatistics(report, error) {
+    const current = pendingStatistics;
+    if (!current) return;
+    pendingStatistics = null;
+    if (error) current.reject(new Error(safeText(error)));
+    else current.resolve(report);
+  }
+
+  async function queryStatistics(days) {
+    if (pendingStatistics || busy || !configLoaded || !runtimeReady || !savedBridgeConfig?.admin_url ||
+        !savedBridgeConfig?.admin_api_key || !savedBridgeConfig?.account_ids?.length) {
+      throw new Error('请先保存管理连接和监控账号，等待运行节点就绪。');
+    }
+    const token = crypto.getRandomValues(new Uint32Array(4)).join('-');
+    busy = true;
+    updateAddAccountControls();
+    try {
+      await request('config.save', { config: { ...savedBridgeConfig, statistics_request: { token, days } } });
+      return new Promise((resolve, reject) => {
+        pendingStatistics = { token, resolve, reject, deadline: Date.now() + 35000 };
+        refreshStatus();
+      });
+    } finally {
+      busy = false;
+      updateAddAccountControls();
+    }
+  }
+
   function renderStatus(result, fromHealth = false) {
     let snapshot;
     try { snapshot = JSON.parse(result.status_json || '{}'); } catch (_) { throw new Error('运行快照无法解析。'); }
     runtimeHostname = typeof snapshot.hostname === 'string' ? snapshot.hostname : runtimeHostname;
     overallMonitoring = { state: safeText(snapshot.overall_state, 'unknown'), reason: safeText(snapshot.overall_reason, '') };
     runtimeReady = typeof snapshot.version === 'string' && snapshot.version !== '';
+    document.querySelector('.header-status').classList.toggle('online', runtimeReady);
     if (fromHealth) {
       // A failed save can leave the preceding successful response on the host.
       // Never present that older response as the result of a fresh command.
-      if (snapshot.account_request && snapshot.account_request.token !== runtimeAccountRequest?.previousToken) {
-        runtimeAccountRequest = snapshot.account_request;
+      const incoming = snapshot.account_request;
+      const waiting = submittingRequest || (runtimeAccountRequest?.state === 'running' ? runtimeAccountRequest : null);
+      const matches = !waiting || (incoming?.token === waiting.token && incoming.account_id === waiting.account_id &&
+        (incoming.mode || '') === (waiting.mode || ''));
+      if (matches && incoming?.token && incoming.token !== runtimeAccountRequest?.previousToken) {
+        runtimeAccountRequest = incoming;
       } else if (runtimeAccountRequest?.state === 'running' && !submittingRequest) {
-        runtimeAccountRequest = { ...runtimeAccountRequest, state: 'failed', error: '运行节点未返回请求状态，请先核对用量再重试。' };
+        const error = runtimeAccountRequest.mode === 'models' ? '运行节点未返回模型列表，仍可手动填写。' : '运行节点未返回请求状态，请先核对用量再重试。';
+        const previousToken = incoming?.token && incoming.token !== waiting.token ? incoming.token : runtimeAccountRequest.previousToken;
+        runtimeAccountRequest = { ...runtimeAccountRequest, previousToken, state: 'failed', error };
       }
       if ($('runtime-detail-dialog').open || $('account-request-dialog').open) renderAccountRequest();
     }
@@ -2445,10 +3092,22 @@
     const accountsChanged = nextAccounts.length !== accounts.length || nextAccounts.some((account, index) => account !== accounts[index]);
     if (accountsChanged) accounts = nextAccounts;
     setText('runtime-mode', ({ unconfigured: '未配置', monitoring: '仅监控', automatic: '自动管理', preview: '调度预演', standby: '待机', error: '运行异常' })[snapshot.mode] || '未知');
+    $('runtime-mode').dataset.mode = snapshot.mode || '';
     setText('runtime-storage', snapshot.storage_ready ? '可用' : '未就绪');
+    $('runtime-storage').classList.toggle('is-unavailable', !snapshot.storage_ready);
     const version = runtimeReady ? safeText(snapshot.version).replace(/^v/, '') : '';
     setText('runtime-version', version || '未知');
     if (version) setText('top-version', `v${version}`);
+    if (fromHealth) {
+      receiveUpdate(snapshot.update_check);
+      receiveFeishuTest(snapshot.feishu_test);
+      const result = snapshot.statistics;
+      if (pendingStatistics && result?.token === pendingStatistics.token && result.state !== 'running') {
+        if (result.state === 'success' && result.report) finishStatistics(result.report);
+        else finishStatistics(null, result.error || '统计读取失败，请稍后重试。');
+      }
+    }
+    replay?.render(resetSessionPending ? {} : snapshot, savedConfig);
     setText('runtime-last-poll', snapshot.last_poll ? new Date(snapshot.last_poll).toLocaleString('zh-CN', { hour12: false }) : '尚未采集');
     setText('runtime-next-poll', snapshot.next_poll ? new Date(snapshot.next_poll).toLocaleString('zh-CN', { hour12: false }) : '未知');
     const collection = samplingActive ? snapshot.collection : null;
@@ -2470,7 +3129,7 @@
     monitoringMetrics = snapshot.metrics && typeof snapshot.metrics === 'object' ? snapshot.metrics : null;
     renderTimeline(snapshot.switch_timeline);
     renderConfigAudit(snapshot.config_audit);
-    if (accountsChanged || sessionChanged || wasResetPending !== resetSessionPending || wasSampling !== samplingActive) {
+    if (accountsChanged || sessionChanged || wasResetPending !== resetSessionPending || wasSampling !== samplingActive || nextMaintenanceEnd <= Date.now()) {
       const oldPlatform = activePlatform;
       renderGroups();
       if (oldPlatform !== activePlatform) renderRuleEditor();
@@ -2498,7 +3157,8 @@
       statusBusy = false;
       if (!disposed) {
         window.clearTimeout(pollTimer);
-        const delay = runtimeAccountRequest?.state === 'running' ? 2000 : 10000;
+        const delay = pendingUpdate?.deadline || pendingFeishuTest?.deadline || pendingStatistics
+          ? 1000 : runtimeAccountRequest?.state === 'running' ? 2000 : 10000;
         pollTimer = window.setTimeout(refreshStatus, revision === samplingRevision ? delay : 0);
       }
     }
@@ -2519,6 +3179,7 @@
       } else label = '等待本轮采集';
     }
     setText('monitor-countdown', label);
+    $('monitor-countdown').hidden = !monitorEnabled();
   }
   async function requestManualPoll() {
     if ($('manual-poll').disabled) return;
@@ -2566,18 +3227,26 @@
       return;
     }
     const id = input.value.trim();
-    const message = addAccount(id);
+    const message = validateNewAccountID(id);
     $('add-account-error').textContent = message;
     $('add-account-error').hidden = !message;
-    if (!message) {
-      if (await saveConfig(false)) {
-        input.value = '';
-        scheduleAddRefresh();
+    if (message) return;
+    if (automationEnabled) {
+      try {
+        if (await commitAccountChanges([newAccountChange(id)], true)) input.value = '';
+      } catch (error) {
+        $('add-account-error').textContent = error.message;
+        $('add-account-error').hidden = false;
       }
-      else {
-        accounts = accounts.filter((account) => account.id !== id);
-        renderGroups();
-      }
+      return;
+    }
+    addAccount(id);
+    if (await saveConfig()) {
+      input.value = '';
+      scheduleAddRefresh();
+    } else {
+      accounts = accounts.filter((account) => account.id !== id);
+      renderGroups();
     }
   }
 
@@ -2587,10 +3256,24 @@
     }
   }
 
+  $('check-update').addEventListener('click', checkForUpdates);
+  $('update-retry').addEventListener('click', checkForUpdates);
+  $('close-update').addEventListener('click', () => $('update-dialog').close());
+  $('copy-update-release').addEventListener('click', () => copyUpdateURL('update-release-url'));
+  $('copy-update-download').addEventListener('click', () => copyUpdateURL('update-download-url'));
   $('sort-direction').addEventListener('change', renderGroups);
+  $('account-search').addEventListener('input', refreshAccountFilter);
+  $('account-filter').addEventListener('change', refreshAccountFilter);
+  $('clear-account-filter').addEventListener('click', () => { clearAccountFilter(); refreshAccountFilter(); });
+  $('account-select-all').addEventListener('change', (event) => {
+    selectedAccounts.clear();
+    if (event.target.checked) for (const account of visibleAccounts().filter(matchesAccountFilter)) selectedAccounts.add(account.id);
+    updateBatchControls();
+  });
   $('platform-select').addEventListener('change', (event) => {
     try { if (configLoaded && !monitorEnabled()) capturePlatformRules(); }
     catch (error) { $('platform-select').value = activePlatform; showMessage(error.message, 'error'); return; }
+    clearAccountFilter();
     activePlatform = event.target.value;
     platformSelected = true;
     renderGroups();
@@ -2606,9 +3289,227 @@
   });
   document.querySelectorAll('[data-close-dialog]').forEach((button) => button.addEventListener('click', () => $('account-dialog').close()));
   document.querySelectorAll('[data-close-runtime]').forEach((button) => button.addEventListener('click', () => $('runtime-detail-dialog').close()));
+  $('runtime-detail-dialog').addEventListener('scroll', markDetailSection, { passive: true });
+  $('runtime-detail-dialog').querySelector('.detail-jumps').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-detail-target]');
+    if (!button) return;
+    const section = $(button.dataset.detailTarget);
+    const dialog = $('runtime-detail-dialog');
+    const header = dialog.querySelector('.dialog-head');
+    dialog.scrollTop += section.getBoundingClientRect().top - header.getBoundingClientRect().bottom - 12;
+    section.tabIndex = -1;
+    section.focus({ preventScroll: true });
+  });
   document.querySelectorAll('input[name="rate_mode"]').forEach((radio) => radio.addEventListener('change', () => {
     $('edit-fixed-rate').disabled = !document.querySelector('input[name="rate_mode"][value="fixed"]').checked;
   }));
+  function maintenanceSetting(prefix) {
+    const action = $(prefix + '-maintenance').value;
+    if (action === 'clear') return 0;
+    if (!action) return null;
+    const until = new Date($(prefix + '-until').value).getTime();
+    if (!Number.isFinite(until) || until <= Date.now()) throw new Error('请填写晚于当前时间的本地维护截止时间。');
+    if (until > 253402300799000) throw new Error('维护截止时间不能晚于 9999 年。');
+    return Math.floor(until / 1000);
+  }
+  function validateAccountChanges(changes) {
+    const updates = new Map(changes.map(({ after }) => [after.id, after]));
+    const counts = new Map();
+    for (const account of accounts) {
+      const next = updates.get(account.id) || account;
+      if (!next.fallback) continue;
+      if (next.group === 'temporary') throw new Error(`临时组账号不能设置托底资格。请先取消账号 ${next.id} 的托底资格。`);
+      const platform = next.platform || 'unknown';
+      counts.set(platform, (counts.get(platform) || 0) + 1);
+    }
+    const unknown = counts.get('unknown') || 0;
+    counts.delete('unknown');
+    if (unknown > 2 || [...counts.values()].some((count) => count + unknown > 2)) {
+      throw new Error('未知平台账号也会占用名额，每个平台最多设置 2 个托底账号。');
+    }
+  }
+
+  const rateLabel = (account) => account.rateMode === 'fixed' ? '固定 ' + number(account.fixedRate) : '读取上游';
+  function accountDifferences({ before, after }) {
+    if (!before) return ['新增 → 临时组', '读取上游倍率'];
+    const details = [];
+    if (before.group !== after.group) details.push(`分组 ${groupFor(before.group).name} → ${groupFor(after.group).name}`);
+    if ((before.rateMode === 'fixed') !== (after.rateMode === 'fixed') || after.rateMode === 'fixed' && before.fixedRate !== after.fixedRate) {
+      details.push(`倍率 ${rateLabel(before)} → ${rateLabel(after)}`);
+    }
+    if (Boolean(before.fallback) !== Boolean(after.fallback)) details.push(after.fallback ? '托底 无 → 有' : '托底 有 → 无');
+    if ((before.maintenanceUntil || 0) !== (after.maintenanceUntil || 0)) {
+      details.push(maintenanceText(before.maintenanceUntil) + ' → ' + maintenanceText(after.maintenanceUntil));
+    }
+    return details;
+  }
+
+  async function confirmAccountImpact(changes) {
+    const moving = changes.filter(({ before, after }) => before && before.group !== after.group);
+    const temporary = changes.filter(({ before, after }) => after.group === 'temporary' && before?.group !== 'temporary');
+    const warnings = [];
+    if (moving.length) warnings.push(`移组的 ${moving.length} 个账号将重置健康状态、采样窗口及历史。`);
+    if (temporary.length) warnings.push(`${temporary.length} 个账号进入临时组，自动管理时会在宿主关闭调度，并将优先级设为 99。`);
+    if (changes.some(({ before, after }) => after.maintenanceUntil !== before?.maintenanceUntil && after.maintenanceUntil)) {
+      warnings.push('自动管理时，维护账号暂停调用，到期后按规则重新评估。');
+    }
+    setText('account-impact-title', `确认变更 ${changes.length} 个账号`);
+    setText('account-impact-warning', warnings.join('') || '仅保存以下变更，其余账号保持不变。');
+    $('account-impact-list').replaceChildren(...changes.map((change) => {
+      const row = document.createElement('li');
+      const name = document.createElement('strong');
+      name.textContent = `ID ${change.after.id}${change.before ? ' · ' + change.before.name : ''}`;
+      row.append(name, accountDifferences(change).join('，'));
+      return row;
+    }));
+    const dialog = $('account-impact-dialog');
+    dialog.returnValue = '';
+    dialog.showModal();
+    $('account-impact-list').scrollTop = 0;
+    return new Promise((resolve) => dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true }));
+  }
+
+  // Start with the last acknowledged config. Unrelated accounts, draft rules and connection inputs stay untouched.
+  async function commitAccountChanges(changes, preview) {
+    if (!configLoaded || busy || !runtimeReady || disposed) return false;
+    validateAccountChanges(changes);
+    const baseline = savedBridgeConfig;
+    if (preview && !await confirmAccountImpact(changes)) return false;
+    if (busy || !runtimeReady || disposed || baseline !== savedBridgeConfig) throw new Error('账号配置已变化，请重新核对后再提交。');
+    const config = { ...baseline, account_ids: [...savedConfig.account_ids], account_settings: [...savedConfig.account_settings],
+      executor_hostname: savedConfig.executor_hostname || runtimeHostname || '' };
+    let adding = false;
+    for (const { before, after } of changes) {
+      const id = Number(after.id);
+      if (before && accounts.find((account) => account.id === after.id)?.platform !== before.platform) throw new Error('账号平台已更新，请重新选择。');
+      if (after.maintenanceUntil && after.maintenanceUntil !== before?.maintenanceUntil && !underMaintenance(after)) throw new Error('维护截止时间已过，请重新设置。');
+      const index = config.account_settings.findIndex((setting) => setting.account_id === id);
+      const setting = { ...config.account_settings[index], account_id: id, group: after.group,
+        platform: after.platform === 'unknown' ? '' : after.platform, rate_mode: after.rateMode === 'fixed' ? 'fixed' : 'upstream' };
+      if (after.rateMode === 'fixed') setting.fixed_rate = after.fixedRate;
+      if (after.fallback) setting.fallback = true;
+      else delete setting.fallback;
+      if (after.maintenanceUntil || before?.maintenanceUntil) setting.maintenance_until = after.maintenanceUntil || 0;
+      if (index < 0) config.account_settings.push(setting);
+      else config.account_settings[index] = setting;
+      if (!before) { config.account_ids.push(id); adding = true; }
+    }
+    busy = true;
+    updateAddAccountControls();
+    try {
+      const response = await request('config.save', { config });
+      if (!Array.isArray(response.config?.account_ids)) throw new Error('宿主未返回账号配置，请刷新确认。');
+      savedConfig = rememberBridgeConfig(response.config);
+      const moved = changes.filter(({ before, after }) => before && before.group !== after.group);
+      if (adding) clearAccountFilter();
+      applyAccountSettings(savedConfig);
+      for (const { after } of moved) resetAccountQualityAfterPlacementChange(accounts.find((account) => account.id === after.id));
+      setField('account-ids', savedConfig.account_ids.join(', '));
+      renderEventAccountFilter();
+      if (adding) scheduleAddRefresh();
+      showMessage(adding ? `已添加 ${changes.length} 个账号到临时组，等待读取所属平台。` : `已保存 ${changes.length} 个账号的配置。`, 'success');
+      return true;
+    } catch (error) {
+      throw new Error('保存未成功，请保留当前输入并重试。' + (error.message || ''));
+    } finally {
+      busy = false;
+      if (!disposed) { renderGroups(); refreshStatus(); }
+    }
+  }
+
+  function parseBatchIDs() {
+    const ids = [], invalid = [], existing = [], repeated = [], seen = new Set();
+    const known = new Set(accounts.map((account) => account.id));
+    for (const id of $('batch-ids').value.split(/[\s,，;；、]+/).filter(Boolean)) {
+      if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) invalid.push(id);
+      else if (seen.has(id)) repeated.push(id);
+      else {
+        seen.add(id);
+        (known.has(id) ? existing : ids).push(id);
+      }
+    }
+    const describe = (label, list) => `${label} ${list.length}${list.length ? '（' + list.slice(0, 5).map((id) => id.slice(0, 20)).join('、') + (list.length > 5 ? '…' : '') + '）' : ''}`;
+    const total = accounts.length + ids.length;
+    const skipped = [['无效', invalid], ['重复', repeated], ['已存在', existing]]
+      .filter(([, list]) => list.length).map(([label, list]) => describe(label, list));
+    const lines = [`可新增 ${ids.length} 个 · 保存后 ${total}/100 个`];
+    if (skipped.length) lines.push('跳过' + skipped.join('、'));
+    lines.push(total > 100 ? '超过 100 个上限，请减少本次添加数量。' : '新账号进入临时组，自动管理时将关闭调用。');
+    setText('batch-id-summary', lines.join('\n'));
+    return { ids, total };
+  }
+
+  function openBatchDialog(adding) {
+    if (busy || !runtimeReady || !configLoaded) return;
+    batchSelection = adding ? [] : [...selectedAccounts];
+    if (!adding && !batchSelection.length) return;
+    $('batch-form').reset();
+    $('batch-add-fields').hidden = !adding;
+    $('batch-edit-fields').hidden = adding;
+    $('batch-rate-field').hidden = $('batch-until').hidden = $('batch-error').hidden = true;
+    setText('batch-title', adding ? '批量添加' : '批量编辑');
+    if (adding) parseBatchIDs();
+    else {
+      setText('batch-selection', `${platformNames[activePlatform] || activePlatform} · 已选 ${batchSelection.length} 个账号。仅修改指定字段，维护截止时间使用本地时间。`);
+      $('batch-group').replaceChildren(new Option('保持不变', ''), ...groups.map((group) => new Option(group.name, group.id)));
+    }
+    $('batch-dialog').showModal();
+    $(adding ? 'batch-ids' : 'batch-group').focus();
+  }
+  function batchChanges() {
+    if (!batchSelection.length) {
+      const { ids, total } = parseBatchIDs();
+      if (total > 100) throw new Error('本次添加会超过 100 个账号上限，请减少数量后重试。');
+      if (!ids.length) throw new Error('没有可以新增的有效账号 ID。');
+      return ids.map(newAccountChange);
+    }
+    const group = $('batch-group').value;
+    const fallback = $('batch-fallback').value;
+    const rateMode = $('batch-rate').value;
+    const raw = $('batch-fixed-rate').value.trim();
+    const fixedRate = Number(raw);
+    if (rateMode === 'fixed' && (!raw || !Number.isFinite(fixedRate) || fixedRate < 0 || fixedRate > 1000000)) {
+      throw new Error('请填写 0–1000000 之间的固定倍率。');
+    }
+    const until = maintenanceSetting('batch');
+    return batchSelection.map((id) => {
+      const before = accounts.find((item) => item.id === id);
+      if (!before || !selectedAccounts.has(id)) throw new Error('筛选结果已更新，请关闭弹窗并重新选择账号。');
+      const after = { ...before, group: group || before.group, rateMode: rateMode || before.rateMode,
+        fixedRate: rateMode === 'fixed' ? fixedRate : before.fixedRate,
+        fallback: fallback ? fallback === 'yes' : before.fallback, maintenanceUntil: until ?? before.maintenanceUntil };
+      return { before, after };
+    }).filter((change) => accountDifferences(change).length);
+  }
+  $('batch-add').addEventListener('click', () => openBatchDialog(true));
+  $('batch-edit').addEventListener('click', () => openBatchDialog(false));
+  $('batch-ids').addEventListener('input', parseBatchIDs);
+  $('batch-rate').addEventListener('change', () => { $('batch-rate-field').hidden = $('batch-rate').value !== 'fixed'; });
+  for (const prefix of ['edit', 'batch']) {
+    $(prefix + '-maintenance').addEventListener('change', () => {
+      $(prefix + '-until').hidden = $(prefix + '-maintenance').value !== 'set';
+    });
+  }
+  document.querySelectorAll('[data-close-batch]').forEach((button) => button.addEventListener('click', () => $('batch-dialog').close()));
+  $('batch-form').addEventListener('input', () => { $('batch-error').hidden = true; });
+  document.querySelectorAll('#account-impact-dialog button').forEach((button) => button.addEventListener('click', () => {
+    $('account-impact-dialog').close(button.value);
+  }));
+  $('batch-preview').addEventListener('click', async () => {
+    $('batch-error').hidden = true;
+    try {
+      const changes = batchChanges();
+      if (!changes.length) throw new Error('没有需要保存的变更，请调整至少一项设置。');
+      if (!await commitAccountChanges(changes, true)) return;
+      selectedAccounts.clear();
+      updateBatchControls();
+      $('batch-dialog').close();
+    } catch (error) {
+      setText('batch-error', error.message);
+      $('batch-error').hidden = false;
+    }
+  });
+
   async function saveAccountEdits(event) {
     event.preventDefault();
     if (!editingAccount || busy || !configLoaded || !runtimeReady) return;
@@ -2625,53 +3526,18 @@
     const id = editingAccount.id;
     const account = accounts.find((item) => item.id === id);
     if (!account) return;
-    const previous = { group: account.group, fallback: account.fallback, rateMode: account.rateMode, fixedRate: account.fixedRate };
-    const nextGroup = $('edit-group').value;
-    const fallback = $('edit-fallback').checked;
-    if (fallback && nextGroup === 'temporary') {
-      $('edit-rate-error').textContent = '临时组账号不能设置托底资格。';
-      $('edit-rate-error').hidden = false;
-      return;
-    }
-    if (fallback) {
-      const selected = accounts.filter((item) => item.id !== id && item.fallback);
-      selected.push({ platform: account.platform || 'unknown' });
-      const unknown = selected.filter((item) => !item.platform || item.platform === 'unknown').length;
-      const counts = new Map();
-      selected.forEach((item) => {
-        if (item.platform && item.platform !== 'unknown') counts.set(item.platform, (counts.get(item.platform) || 0) + 1);
-      });
-      if (unknown > 2 || [...counts.values()].some((count) => count + unknown > 2)) {
-        $('edit-rate-error').textContent = '未知平台账号也会占用名额；每个平台最多设置 2 个托底账号。';
-        $('edit-rate-error').hidden = false;
-        return;
-      }
-    }
-    if (nextGroup !== 'temporary' && mode === 'fixed' && !Number.isFinite(fixedRate)) {
-      $('edit-rate-error').textContent = '进入调用组前必须填写固定倍率。';
-      $('edit-rate-error').hidden = false;
-      $('edit-fixed-rate').focus();
-      return;
-    }
-    account.group = nextGroup;
-    account.fallback = fallback;
-    account.rateMode = mode;
-    if (mode === 'fixed') account.fixedRate = fixedRate;
     $('edit-rate-error').hidden = true;
-    if (await saveConfig(false)) {
-      if (nextGroup !== previous.group) {
-        const saved = accounts.find((item) => item.id === id);
-        if (saved) resetAccountQualityAfterPlacementChange(saved);
-      }
+    try {
+      const after = { ...account, group: $('edit-group').value, fallback: $('edit-fallback').checked, rateMode: mode,
+        fixedRate: requiresFixed ? fixedRate : account.fixedRate, maintenanceUntil: maintenanceSetting('edit') ?? account.maintenanceUntil };
+      const moving = after.group !== account.group && (account.group !== 'temporary' || monitorEnabled());
+      if (!await commitAccountChanges([{ before: account, after }], moving || after.maintenanceUntil !== account.maintenanceUntil)) return;
       $('account-dialog').close();
       editingAccount = null;
-    } else {
-      const current = accounts.find((item) => item.id === id);
-      if (current) Object.assign(current, previous);
-      $('edit-rate-error').textContent = '保存未成功，请保留当前输入并重试。';
+    } catch (error) {
+      $('edit-rate-error').textContent = error.message;
       $('edit-rate-error').hidden = false;
     }
-    renderGroups();
   }
   $('edit-save-button').addEventListener('click', saveAccountEdits);
   $('account-edit-form').addEventListener('submit', (event) => event.preventDefault());
@@ -2691,7 +3557,7 @@
     const index = accounts.findIndex((account) => account.id === removingAccount.id);
     if (index !== -1) accounts.splice(index, 1);
     if (accounts.length === 0) automationEnabled = false;
-    if (await saveConfig(false)) { $('delete-account-dialog').close(); removingAccount = null; }
+    if (await saveConfig()) { $('delete-account-dialog').close(); removingAccount = null; }
     else { accounts = previous; automationEnabled = wasEnabled; }
     renderGroups();
   });
@@ -2701,14 +3567,14 @@
     automationEnabled = !automationEnabled;
     $('automation-enabled').checked = automationEnabled;
     renderGroups();
-    if (!await saveConfig(false)) automationEnabled = previous;
+    if (!await saveConfig()) automationEnabled = previous;
     renderGroups();
   });
   $('preview-toggle').addEventListener('click', async () => {
     if ($('preview-toggle').disabled) return;
     const previous = previewMode;
     previewMode = !previewMode;
-    if (!await saveConfig(false)) previewMode = previous;
+    if (!await saveConfig()) previewMode = previous;
     renderGroups();
   });
   $('open-account-request').addEventListener('click', openAccountRequest);
@@ -2718,7 +3584,7 @@
     const current = submittingRequest || runtimeAccountRequest;
     const selected = current && String(current.account_id) === requestAccountID();
     setField('runtime-account-request-model', selected ? current.model : '');
-    if (selected && ['submitting', 'running'].includes(current.state)) {
+    if (selected && current.mode !== 'models' && ['submitting', 'running'].includes(current.state)) {
       requestMode = current.mode || '';
       setField('dubias-samples', current.samples || 1);
     }
@@ -2737,28 +3603,41 @@
     requestValidation = '';
     renderAccountRequest();
   });
-  $('runtime-account-request-send').addEventListener('click', sendAccountRequest);
+  $('runtime-account-request-model').addEventListener('input', syncRequestModel);
+  $('request-model-list').addEventListener('change', () => {
+    const id = $('request-model-list').value;
+    if (id) setField('runtime-account-request-model', id);
+    else syncRequestModel();
+  });
+  $('request-load-models').addEventListener('click', () => sendAccountRequest(true));
+  $('runtime-account-request-send').addEventListener('click', () => sendAccountRequest());
+  $('request-view-preview').addEventListener('click', () => switchRequestView(false));
+  $('request-view-raw').addEventListener('click', () => switchRequestView(true));
   function closeAccountRequest() {
     if ($('runtime-detail-dialog').open || $('account-request-dialog').open) return;
-    const preview = $('runtime-account-request-preview');
-    preview.hidden = true;
-    preview.removeAttribute('srcdoc');
-    delete preview.dataset.token;
+    resultBeforeModelLookup = null;
+    renderRequestModels(null, '', false);
+    renderRequestOutput(null);
+    renderRequestMetrics(null);
     renderFingerprint(null);
     resetRequestFields();
   }
   $('runtime-detail-dialog').addEventListener('close', closeAccountRequest);
   $('account-request-dialog').addEventListener('close', closeAccountRequest);
-  $('test-connection').addEventListener('click', () => saveConfig(true));
+  $('test-connection').addEventListener('click', () => saveConfig({ connection: true, test: true }));
   $('feishu-receive-id-type').addEventListener('change', updateFeishuReceiver);
+  document.querySelector('.feishu-notifications').addEventListener('input', updateFeishuTestControls);
+  $('feishu-test-send').addEventListener('click', sendFeishuTest);
   $('manual-poll').addEventListener('click', requestManualPoll);
-  $('save-config').addEventListener('click', () => saveConfig(false));
+  $('save-config').addEventListener('click', () => saveConfig({ connection: true }));
   $('group-rules-list').addEventListener('input', updateRuleInputs);
   $('group-rules-list').addEventListener('change', updateRuleInputs);
   initializeQualityGradeFields();
   renderQualityGradeLegend();
   $('quality-grade-fields').addEventListener('input', updateRuleInputs);
   $('platform-fallback-limit').addEventListener('input', updateRuleInputs);
+  $('scheduling-strategy').addEventListener('change', updateRuleInputs);
+  for (const input of document.querySelectorAll('.scheduling-fields input')) input.addEventListener('input', updateRuleInputs);
   for (const id of ['instant-eviction-enabled', 'instant-eviction-samples', 'instant-eviction-hits', 'instant-eviction-cache', 'instant-eviction-ttft']) {
     const control = $(id);
     control.addEventListener('input', updateRuleInputs);
@@ -2777,11 +3656,12 @@
     setField('instant-eviction-ttft', 60);
     setQualityGradeFields(savedConfig?.rule.quality_grades || defaultQualityGrades);
     setField('platform-fallback-limit', 2);
+    setSchedulingFields(defaultScheduling);
     updateRuleInputs();
     $('save-message').textContent = `${platformNames[activePlatform] || activePlatform} 的规则已恢复默认，保存后生效。`;
   });
   $('save-rules').addEventListener('click', async () => {
-    const success = await saveConfig(false, activePlatform);
+    const success = await saveConfig({ rulePlatform: activePlatform });
     $('save-message').textContent = success ? '当前平台规则、采集和告警设置已保存。' : '未保存成功，请检查设置并重试。';
   });
   $('event-prev').addEventListener('click', () => { eventPage -= 1; renderEventPage(); });
@@ -2820,9 +3700,13 @@
     renderAccountEvents({ id: detailAccountId });
   });
 
+  const statistics = window.initStatistics?.(queryStatistics, safeText);
+  const replay = window.initReplay?.(safeText);
   window.addEventListener('message', receiveMessage);
   window.addEventListener('pagehide', () => {
     disposed = true;
+    hideFeedback();
+    finishStatistics(null, '页面已关闭。');
     window.clearTimeout(pollTimer);
     window.clearInterval(countdownTimer);
     for (const entry of pending.values()) { window.clearTimeout(entry.timer); entry.reject(new Error('页面已关闭。')); }
@@ -2832,6 +3716,15 @@
   renderRuleEditor();
   updateAddAccountControls();
   countdownTimer = window.setInterval(() => {
+    if (pendingUpdate?.deadline && Date.now() >= pendingUpdate.deadline) {
+      showUpdateStatus('failed', '等待检查结果超时，请稍后重试。');
+    }
+    if (pendingStatistics && Date.now() >= pendingStatistics.deadline) {
+      finishStatistics(null, '等待用量统计超时，请稍后重新查询。');
+    }
+    if (pendingFeishuTest?.deadline && Date.now() >= pendingFeishuTest.deadline) {
+      showFeishuTestStatus('failed', '等待发送结果超时，请先核对目标会话，避免重复发送。');
+    }
     updatePollControls();
     document.querySelectorAll('.monitor-retry-countdown').forEach(updateMonitorRetry);
     if ($('runtime-detail-dialog').open) updateDetailRetry(accounts.find((account) => account.id === detailAccountId));
